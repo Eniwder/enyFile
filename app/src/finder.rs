@@ -42,8 +42,8 @@ pub struct Finder {
 }
 impl Finder {
     /// Reparse-point folders (junctions, symbolic links) are listed but entered only with
-    /// `follow`, and then only when their target is outside everything walked so far:
-    /// that rules out cycles and walking the same tree twice.
+    /// `follow`, and then only when their target is outside the root and previously
+    /// accepted link targets. Overlapping external trees can still have distinct paths.
     pub fn start(
         root: PathBuf,
         show_hidden: bool,

@@ -778,6 +778,8 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         expect(Arc::ptr_eq(&snapshot, &c.data(0)) && c.panes[0].back.len() == history, "timeout retains listing and history; late reply ignored")?;
                         c.navigate(0, snapshot.dir.clone(), Mode::Refresh);
                         let retry = c.panes[0].generation;
+                        c.complete(0, generation, Ok(Arc::new(Snapshot::new(root.join("right"), Vec::new(), None))));
+                        expect(Arc::ptr_eq(&snapshot, &c.data(0)), "late success cannot replace the listing during a retry")?;
                         c.listing_timed_out(0, generation);
                         expect(c.panes[0].generation == retry && c.panes[0].pending.is_some(), "old timeout cannot cancel retry")?;
                     }

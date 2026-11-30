@@ -205,6 +205,7 @@ struct Mail {
     icons: Vec<IconRequest>,
     pending: Option<Job>,
     closed: bool,
+    working: bool,
 }
 /// One listing/sort worker per pane. A newer request replaces an unstarted older one.
 struct Worker {
@@ -213,11 +214,15 @@ struct Worker {
 }
 impl Worker {
     fn new(pane: usize) -> Self {
+        Self::with_replies(pane, post)
+    }
+    fn with_replies(pane: usize, post: impl Fn(Reply) -> bool + Send + 'static) -> Self {
         let mail = Arc::new((
             Mutex::new(Mail {
                 icons: Vec::new(),
                 pending: None,
                 closed: false,
+                working: true,
             }),
             Condvar::new(),
         ));
@@ -241,12 +246,14 @@ impl Worker {
             loop {
                 let job = {
                     let mut m = lock.lock().unwrap();
+                    m.working = false;
                     while m.pending.is_none() && m.icons.is_empty() && !m.closed {
                         m = cv.wait(m).unwrap();
                     }
                     if m.closed {
                         return;
                     }
+                    m.working = true;
                     if m.pending.is_none() {
                         let requests = std::mem::take(&mut m.icons);
                         drop(m);
@@ -365,6 +372,31 @@ impl Worker {
         let handle = windows::Win32::Foundation::HANDLE(self.thread.as_raw_handle());
         let _ = unsafe { windows::Win32::System::IO::CancelSynchronousIo(handle) };
     }
+    /// Keep at most one retiring worker per pane. A finished worker frees its slot.
+    fn recover(&mut self, retiring: &mut Option<Self>, replacement: impl FnOnce() -> Self) -> bool {
+        self.cancel();
+        if !self.mail.0.lock().unwrap().working && !self.thread.is_finished() {
+            return true;
+        }
+        if retiring
+            .as_ref()
+            .is_some_and(|worker| worker.thread.is_finished())
+        {
+            *retiring = None;
+        }
+        if retiring.is_some() {
+            return false;
+        }
+        let old = std::mem::replace(self, replacement());
+        old.close();
+        *retiring = Some(old);
+        true
+    }
+    fn close(&self) {
+        let (lock, cv) = &*self.mail;
+        lock.lock().unwrap().closed = true;
+        cv.notify_one();
+    }
     fn request_icons(&self, icons: Vec<IconRequest>) {
         let (lock, cv) = &*self.mail;
         lock.lock().unwrap().icons = icons;
@@ -380,9 +412,7 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.mail;
-        lock.lock().unwrap().closed = true;
-        cv.notify_one();
+        self.close();
     }
 }
 type PaintState = (usize, Option<usize>, Option<Special>, usize);
@@ -390,6 +420,7 @@ type PaintState = (usize, Option<usize>, Option<Special>, usize);
 struct Pane {
     model: Rc<RowsModel>,
     worker: Worker,
+    retiring_worker: Option<Worker>,
     generation: u64,
     /// Navigation intent only; refreshes and sorts must not invalidate a Shell lookup.
     navigation: u64,
@@ -626,14 +657,20 @@ impl Controller {
         pane.pending = None;
         pane.stale = false;
         pane.deadline.stop();
-        pane.worker.cancel();
+        let can_retry = pane
+            .worker
+            .recover(&mut pane.retiring_worker, || Worker::new(p));
         self.busy(p, false);
         recovery::record(format!(
-            "listing timeout: pane={}, generation={generation}, last_folder={}",
+            "listing timeout: pane={}, generation={generation}, worker_slot_available={can_retry}, last_folder={}",
             p + 1,
             shown(&self.data(p).dir)
         ));
-        self.fail("フォルダの応答がありません。接続を確認して F5 で再試行するか、別のフォルダを開いてください");
+        self.fail(if can_retry {
+            "フォルダの応答がありません。接続を確認して F5 で再試行するか、別のフォルダを開いてください"
+        } else {
+            "フォルダの応答がなく、予備の読み込み枠も使用中です。接続が戻ってから F5 で再試行してください"
+        });
     }
     /// Panes shown by the current layout.
     fn visible(&self) -> usize {
@@ -2974,6 +3011,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             file_images: Default::default(),
         }),
         worker: Worker::new(p),
+        retiring_worker: None,
         generation: 0,
         navigation: 0,
         pending: None,
@@ -3314,6 +3352,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_worker_recovers_with_at_most_one_retiring_worker() {
+        let path = std::env::current_dir().unwrap();
+        let submit = |worker: &Worker, generation, path: &Path| {
+            worker.submit(Job {
+                generation,
+                path: path.to_owned(),
+                source: None,
+                column: 0,
+                descending: false,
+                show_hidden: false,
+                filter: None,
+                automatic: false,
+            });
+        };
+        let blocked_worker = || {
+            let (tx, replies) = mpsc::channel();
+            let (unblock, blocked) = mpsc::channel::<()>();
+            let worker = Worker::with_replies(0, move |reply| {
+                if matches!(reply, Reply::Listing(..)) {
+                    let _ = tx.send(reply);
+                    let _ = blocked.recv();
+                }
+                true
+            });
+            (worker, replies, unblock)
+        };
+        let expect_listing =
+            |replies: &mpsc::Receiver<Reply>, generation, path: &Path| match replies
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+            {
+                Reply::Listing(0, id, Ok(snapshot)) => {
+                    assert_eq!(id, generation);
+                    assert_eq!(snapshot.dir, std::fs::canonicalize(path).unwrap());
+                }
+                _ => panic!("expected a successful local listing"),
+            };
+
+        let (mut worker, old_replies, unblock_old) = blocked_worker();
+        let mut retiring = None;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.mail.0.lock().unwrap().working {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(worker.recover(&mut retiring, || panic!("idle worker can be reused")));
+        submit(&worker, 1, &path);
+        expect_listing(&old_replies, 1, &path);
+
+        let (replacement, replies, unblock_replacement) = blocked_worker();
+        assert!(worker.recover(&mut retiring, || replacement));
+        let other = path.parent().unwrap();
+        submit(&worker, 3, other);
+        expect_listing(&replies, 3, other);
+        assert!(!worker.recover(&mut retiring, || panic!("retiring slot is occupied")));
+
+        drop(unblock_old);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !retiring.as_ref().unwrap().thread.is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(worker.recover(&mut retiring, || Worker::new(0)));
+        drop(unblock_replacement);
+    }
 
     #[test]
     fn typing_search_ignores_special_keys() {
