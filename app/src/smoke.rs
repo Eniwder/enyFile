@@ -1809,20 +1809,33 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         return Ok(false);
                     }
                     expect(ui.get_props_open(), "the dialog is shown once the file is read")?;
+                    use slint::platform::{Key, WindowEvent};
+                    let press = |text: slint::SharedString| {
+                        ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                        ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+                    };
+                    let active = ui.get_active_pane();
+                    let cursor = c.borrow().cursor_row(active as usize);
+                    ui.invoke_focus_pane(active);
+                    press(Key::Tab.into());
+                    press(Key::DownArrow.into());
+                    press(Key::RightArrow.into());
+                    expect(ui.get_active_pane() == active && ui.get_props_open(), "properties keep keyboard focus away from the panes")?;
+                    expect(c.borrow().cursor_row(active as usize) == cursor, "arrows leave the file cursor in place while properties are open")?;
                     let rows: Vec<(String, String)> = ui.get_props_rows().iter().map(|r| (r.label.to_string(), r.value.to_string())).collect();
                     let value = |label: &str| rows.iter().find(|(l, _)| l == label).map(|(_, v)| v.clone()).unwrap_or_default();
                     expect(value("取得元") == "https://example.com/files/invoice.exe", &format!("download source: {rows:?}"))?;
                     expect(value("参照元") == "https://example.com/page" && value("ゾーン") == "インターネット (3)", "referrer and zone")?;
                     expect(value("SHA-256") == "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881", "SHA-256 of the file")?;
                     expect(value("ADS").starts_with("Zone.Identifier"), "the stream is listed")?;
-                    ui.invoke_props_copy();
+                    press(Key::Return.into());
                     let out = std::process::Command::new("powershell")
                         .args(["-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw"])
                         .output()
                         .map_err(|e| e.to_string())?;
                     let copied = String::from_utf8_lossy(&out.stdout).into_owned();
                     expect(copied.contains("SHA-256\t2d711642") && copied.contains("取得元\thttps://example.com/files/invoice.exe"), "すべてコピー puts the lines on the clipboard")?;
-                    ui.invoke_props_close();
+                    press(Key::Escape.into());
                     expect(!ui.get_props_open() && c.borrow().props.is_none(), "the dialog closes")?;
                     s.pass("hidden bidi characters are marked; properties show the download source, streams and SHA-256");
                 }

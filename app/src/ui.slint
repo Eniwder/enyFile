@@ -149,15 +149,16 @@ component Glyph inherits Rectangle {
 component DialogButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
+    in property <bool> keyboard-selected;
     in property <bool> enabled: true;
     preferred-width: label.preferred-width + 28px;
     callback clicked;
     // Taller with a large font.
     height: max(28px, label.preferred-height + 10px);
     border-radius: 3px;
-    border-width: 1px;
-    border-color: root.primary ? Theme.accent : Theme.border;
-    background: touch.pressed ? Theme.border : touch.has-hover && root.enabled ? Theme.hover : Theme.bar;
+    border-width: root.keyboard-selected ? 2px : 1px;
+    border-color: root.keyboard-selected || root.primary ? Theme.accent : Theme.border;
+    background: touch.pressed ? Theme.border : root.keyboard-selected || (touch.has-hover && root.enabled) ? Theme.hover : Theme.bar;
     // Only measured, left unpositioned: a positioned child would change how the button sizes.
     label := Text { text: root.text; visible: false; }
     // 1px above center: the glyphs sit low otherwise.
@@ -222,7 +223,7 @@ component NameDialog inherits Rectangle {
 }
 
 // Alt+Enter: one item's properties, filled in as the worker reads them.
-component PropsDialog inherits Rectangle {
+component PropsDialog inherits FocusScope {
     in property <string> name;
     in property <string> folder;
     in property <[PropRow]> rows;
@@ -233,23 +234,43 @@ component PropsDialog inherits Rectangle {
     callback copy-path();
     callback hash-key();
     callback windows();
-    public function open() { keys.focus(); }
+    // In visual order: path, hash (when available), copy, Windows properties, close.
+    property <int> selected-button: 4;
+    public function open() { root.selected-button = 4; root.focus(); }
+    function move-button(step: int) {
+        let next = mod(root.selected-button + step + 5, 5);
+        root.selected-button = next == 1 && root.hash == 0 ? next + step : next;
+        root.focus();
+    }
+    function activate-button() {
+        if root.selected-button == 0 { root.copy-path(); }
+        else if root.selected-button == 1 { root.hash-key(); }
+        else if root.selected-button == 2 { root.copy(); }
+        else if root.selected-button == 3 { root.windows(); }
+        else { root.close(); }
+    }
+    focus-on-click: false;
     // The label column, wide enough for the longest label at the chosen font size.
     property <length> label-w: max(76px, label-probe.preferred-width, date-probe.preferred-width);
     label-probe := Text { text: "バージョン"; visible: false; }
     date-probe := Text { text: "更新日時"; visible: false; }
-    background: #00000066;
+    Rectangle { width: parent.width; height: parent.height; background: #00000066; }
     TouchArea { }
     function handle-key(e: KeyEvent) -> EventResult {
-        if e.text == Key.Escape || e.text == Key.Return { root.close(); return accept; }
         if e.modifiers.control || e.modifiers.alt { return reject; }
+        if e.text == Key.Escape { root.close(); return accept; }
+        if e.text == Key.Tab { root.move-button(e.modifiers.shift ? -1 : 1); return accept; }
+        if e.text == Key.Backtab || e.text == Key.LeftArrow || e.text == Key.UpArrow { root.move-button(-1); return accept; }
+        if e.text == Key.RightArrow || e.text == Key.DownArrow { root.move-button(1); return accept; }
+        if e.text == Key.Return || e.text == " " { root.activate-button(); return accept; }
         if e.text.to-lowercase() == "c" { root.copy(); return accept; }
         if e.text.to-lowercase() == "h" { root.hash-key(); return accept; }
         if e.text.to-lowercase() == "w" { root.windows(); return accept; }
         return reject;
     }
-    keys := FocusScope {
-        key-pressed(e) => { return root.handle-key(e); }
+    key-pressed(e) => {
+        root.handle-key(e);
+        return accept;
     }
     Rectangle {
         // Grows with the window so a long download URL takes fewer lines.
@@ -274,7 +295,7 @@ component PropsDialog inherits Rectangle {
                         key-pressed(e) => { return root.handle-key(e); }
                     }
                 }
-                DialogButton { text: "パスをコピー"; clicked => { root.copy-path(); } }
+                DialogButton { text: "パスをコピー"; keyboard-selected: root.has-focus && root.selected-button == 0; clicked => { root.copy-path(); } }
             }
             Rectangle { height: 6px; }
             // Scrolls when the window is too short, so the buttons are never cut off.
@@ -311,11 +332,14 @@ component PropsDialog inherits Rectangle {
             Rectangle { height: 10px; }
             HorizontalLayout {
                 spacing: 6px; alignment: end;
-                if root.hash == 1 : DialogButton { text: "SHA-256 を計算(H)"; clicked => { root.hash-key(); } }
-                if root.hash == 2 : DialogButton { text: "SHA-256 をコピー(H)"; clicked => { root.hash-key(); } }
-                DialogButton { text: "すべてコピー(C)"; clicked => { root.copy(); } }
-                DialogButton { text: "Windows のプロパティ(W)"; clicked => { root.windows(); } }
-                DialogButton { text: "閉じる"; primary: true; clicked => { root.close(); } }
+                if root.hash != 0 : DialogButton {
+                    text: root.hash == 1 ? "SHA-256 を計算(H)" : "SHA-256 をコピー(H)";
+                    keyboard-selected: root.has-focus && root.selected-button == 1;
+                    clicked => { root.hash-key(); }
+                }
+                DialogButton { text: "すべてコピー(C)"; keyboard-selected: root.has-focus && root.selected-button == 2; clicked => { root.copy(); } }
+                DialogButton { text: "Windows のプロパティ(W)"; keyboard-selected: root.has-focus && root.selected-button == 3; clicked => { root.windows(); } }
+                DialogButton { text: "閉じる"; primary: true; keyboard-selected: root.has-focus && root.selected-button == 4; clicked => { root.close(); } }
             }
         }
     }
@@ -1824,7 +1848,10 @@ export component App inherits Window {
     callback ask-answer(int, string, bool);
     callback ask-validate(string) -> string;
     public function focus-ask() { asker.open(); }
-    public function focus-pane(pane: int) { if pane == 0 { p0.focus-list(); } else if pane == 1 { p1.focus-list(); } else if pane == 2 { p2.focus-list(); } else { p3.focus-list(); } }
+    public function focus-pane(pane: int) {
+        if root.props-open { return; }
+        if pane == 0 { p0.focus-list(); } else if pane == 1 { p1.focus-list(); } else if pane == 2 { p2.focus-list(); } else { p3.focus-list(); }
+    }
     public function hide-tip(pane: int) { if pane == 0 { p0.hide-tip(); } else if pane == 1 { p1.hide-tip(); } else if pane == 2 { p2.hide-tip(); } else { p3.hide-tip(); } }
     public function focus-address(pane: int) { if pane == 0 { p0.focus-path(); } else if pane == 1 { p1.focus-path(); } else if pane == 2 { p2.focus-path(); } else { p3.focus-path(); } }
     // Find bar over the history line: 0 closed, 1 search (Ctrl+F), 2 filter (Ctrl+Shift+F),
