@@ -3,7 +3,7 @@
 use crate::listing::{self, Entry};
 use std::{
     cmp::Ordering,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -179,9 +179,35 @@ pub fn align<'a>(
     pairs: &[[Option<usize>; 2]],
     only_diff: bool,
     folders: &FolderStates,
+    incomplete: [bool; 2],
 ) -> (Aligned, [Vec<&'a Entry>; 2]) {
     let mut aligned = Aligned::default();
     let mut shown = [Vec::new(), Vec::new()];
+    // A same-name file and folder are displayed as distinct rows, but each is known to exist.
+    let names: [_; 2] = std::array::from_fn(|side| {
+        incomplete[side].then(|| {
+            base[side]
+                .iter()
+                .map(|entry| entry.name_fold.as_str())
+                .collect::<HashSet<_>>()
+        })
+    });
+    let unmatched = |side: usize, entry: &Entry, kind| {
+        if names[side]
+            .as_ref()
+            .is_some_and(|names| !names.contains(entry.name_fold.as_str()))
+        {
+            Diff {
+                unreadable: true,
+                ..Diff::default()
+            }
+        } else {
+            Diff {
+                kind,
+                ..Diff::default()
+            }
+        }
+    };
     for &[a, b] in pairs {
         let pair = [a.map(|i| &base[0][i]), b.map(|i| &base[1][i])];
         let diff = match pair {
@@ -199,14 +225,8 @@ pub fn align<'a>(
                 }
                 diff
             }
-            [Some(_), None] => Diff {
-                kind: 2,
-                ..Diff::default()
-            },
-            [None, Some(_)] => Diff {
-                kind: 1,
-                ..Diff::default()
-            },
+            [Some(a), None] => unmatched(1, a, 2),
+            [None, Some(b)] => unmatched(0, b, 1),
             [None, None] => unreachable!("every match contains at least one entry"),
         };
         let count = match diff.kind {
@@ -282,7 +302,13 @@ mod tests {
         only_diff: bool,
         folders: &FolderStates,
     ) -> (Aligned, [Vec<&'a Entry>; 2]) {
-        super::align([old, new], &match_rows(old, new), only_diff, folders)
+        super::align(
+            [old, new],
+            &match_rows(old, new),
+            only_diff,
+            folders,
+            [false; 2],
+        )
     }
 
     fn folder_pairs(old: &[Entry], new: &[Entry]) -> Vec<[Arc<PathBuf>; 2]> {
@@ -323,6 +349,49 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_listings_keep_unknown_rows_in_difference_mode() {
+        let old = [
+            entry("type", true, 0, 0),
+            entry("changed", false, 1, 0),
+            entry("old-only", false, 1, 0),
+            entry("same", false, 1, 0),
+        ];
+        let new = [
+            entry("changed", false, 2, 0),
+            entry("new-only", false, 1, 0),
+            entry("same", false, 1, 0),
+            entry("type", false, 1, 0),
+        ];
+        let pairs = match_rows(&old, &new);
+        for (incomplete, counts, expected_unknown) in [
+            ([true, false], [2, 1, 1, 1], vec!["new-only"]),
+            ([false, true], [1, 2, 1, 1], vec!["old-only"]),
+            ([true, true], [1, 1, 1, 1], vec!["new-only", "old-only"]),
+            ([false, false], [2, 2, 1, 1], vec![]),
+        ] {
+            let (aligned, shown) =
+                super::align([&old, &new], &pairs, true, &FolderStates::new(), incomplete);
+            assert_eq!(aligned.counts, counts);
+            assert_eq!(aligned.diffs.len(), 5);
+            assert!(aligned.diffs.iter().any(|diff| diff.kind == 3 && diff.size));
+            let unknown: Vec<_> = aligned
+                .pairs
+                .iter()
+                .zip(&aligned.diffs)
+                .filter(|(_, diff)| diff.unreadable)
+                .map(|([a, b], diff)| {
+                    assert_eq!(diff.kind, 0);
+                    a.map(|i| shown[0][i].name.as_str())
+                        .or_else(|| b.map(|i| shown[1][i].name.as_str()))
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(unknown, expected_unknown);
+            assert_eq!(aligned.unreadable, unknown.len());
+        }
+    }
+
+    #[test]
     fn pending_folders_stay_visible_until_resolved() {
         let mut old = [entry("folder", true, 0, 0)];
         let new = [entry("folder", true, 0, 0)];
@@ -332,12 +401,12 @@ mod tests {
         let [[a, _]]: [[Arc<PathBuf>; 2]; 1] =
             super::folder_pairs(base, &pairs).try_into().unwrap();
         let mut states = FolderStates::from([(a.clone(), FolderState::Pending)]);
-        let (aligned, _) = super::align(base, &pairs, true, &states);
+        let (aligned, _) = super::align(base, &pairs, true, &states, [false; 2]);
         assert!(aligned.diffs[0].pending);
         assert_eq!(aligned.pending, 1);
         assert_eq!(aligned.counts, [0; 4]);
         states.remove(&a);
-        let (aligned, _) = super::align(base, &pairs, true, &states);
+        let (aligned, _) = super::align(base, &pairs, true, &states, [false; 2]);
         assert!(aligned.pairs.is_empty());
         assert_eq!(aligned.counts, [0, 0, 0, 1]);
     }

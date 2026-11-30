@@ -282,25 +282,33 @@ impl Worker {
                         .unfiltered
                         .as_ref()
                         .map_or_else(|| source.rows.clone(), |all| all.as_ref().clone());
-                    Ok((source.dir.clone(), rows, source.volume.clone()))
+                    Ok((
+                        source.dir.clone(),
+                        rows,
+                        source.volume.clone(),
+                        source.incomplete,
+                    ))
                 } else {
-                    listing::read(&job.path, job.show_hidden).map(|(dir, rows)| {
+                    listing::read(&job.path, job.show_hidden).map(|(dir, rows, incomplete)| {
                         let volume = listing::volume(&dir).map(Arc::new);
-                        (dir, rows, volume)
+                        (dir, rows, volume, incomplete)
                     })
                 };
-                let result = result.map(|(dir, mut rows, volume)| {
+                let result = result.map(|(dir, mut rows, volume, incomplete)| {
                     listing::sort(&mut rows, job.column, job.descending);
-                    let Some(filter) = &job.filter else {
-                        return Arc::new(Snapshot::new(dir, rows, volume));
+                    let (shown, unfiltered) = match &job.filter {
+                        Some(filter) => (
+                            rows.iter()
+                                .filter(|e| filter.matches_entry(e))
+                                .cloned()
+                                .collect(),
+                            Some(Arc::new(rows)),
+                        ),
+                        None => (rows, None),
                     };
-                    let shown = rows
-                        .iter()
-                        .filter(|e| filter.matches_entry(e))
-                        .cloned()
-                        .collect();
                     let mut snapshot = Snapshot::new(dir, shown, volume);
-                    snapshot.unfiltered = Some(Arc::new(rows));
+                    snapshot.incomplete = incomplete;
+                    snapshot.unfiltered = unfiltered;
                     Arc::new(snapshot)
                 });
                 // Kind icons the Shell failed to give (it can be busy): asked again below.
@@ -496,6 +504,7 @@ struct Controller {
     drive_cursors: HashMap<String, Option<Arc<PathBuf>>>,
     naming: Option<Naming>,
     compare: Option<Comparing>,
+    compare_workers: compare_view::FolderWorkers,
     /// The pane active before the current one: what Ctrl+Shift+D compares with.
     previous: usize,
     /// `--demo`: drives and volume names (this machine's) are not shown.
@@ -951,6 +960,7 @@ impl Controller {
                 .map_or(String::new(), |f| f.text.clone())
                 .into(),
             compare: self.compare_summary(p).into(),
+            incomplete: data.incomplete,
             page: {
                 let (page, pages) = self.panes[p].model.pages();
                 if pages > 1 {
@@ -3068,6 +3078,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         drag_probe: None,
         drive_cursors: HashMap::new(),
         compare: None,
+        compare_workers: compare_view::FolderWorkers::default(),
         previous: 0,
         demo: demo.is_some(),
         props: None,
@@ -3417,6 +3428,44 @@ mod tests {
         }
         assert!(worker.recover(&mut retiring, || Worker::new(0)));
         drop(unblock_replacement);
+    }
+
+    #[test]
+    fn listing_worker_keeps_incomplete_on_filter_and_clears_it_on_reload() {
+        let path = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::with_replies(0, move |reply| {
+            !matches!(reply, Reply::Listing(..)) || tx.send(reply).is_ok()
+        });
+        let mut snapshot = Snapshot::new(path.clone(), Vec::new(), None);
+        snapshot.incomplete = true;
+        for (generation, source, filter, incomplete) in [
+            (
+                1,
+                Some(Arc::new(snapshot)),
+                listing::Pattern::new("*.rs"),
+                true,
+            ),
+            (2, None, None, false),
+        ] {
+            worker.submit(Job {
+                generation,
+                path: path.clone(),
+                source,
+                column: 0,
+                descending: false,
+                show_hidden: false,
+                filter,
+                automatic: false,
+            });
+            let Reply::Listing(0, id, Ok(snapshot)) =
+                rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            else {
+                panic!("expected a successful listing");
+            };
+            assert_eq!(id, generation);
+            assert_eq!(snapshot.incomplete, incomplete);
+        }
     }
 
     #[test]

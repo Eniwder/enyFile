@@ -56,7 +56,7 @@ export struct MenuItem { text: string, command: int, checkable: bool, checked: b
 export struct Columns { size: bool, date: bool, time: bool, attr: bool, kind: bool }
 export struct ColorRow { label: string, color: color, r: int, g: int, b: int }
 export struct ExtRow { exts: string, color: color, r: int, g: int, b: int }
-export struct PaneInfo { folders: string, files: string, total: string, volume: string, free: string, selected: string, page: string, filter: string, search: string, compare: string, widest-name: string, widest-kind: string }
+export struct PaneInfo { folders: string, files: string, total: string, volume: string, free: string, selected: string, page: string, filter: string, search: string, compare: string, incomplete: bool, widest-name: string, widest-kind: string }
 export struct BookmarkRow { name: string, path: string }
 export struct PlaceRow { label: string, value: string, fallback: string }
 // Agent panel log. kind: 0 request, 1 step, 2 reply, 3 error, 4 note.
@@ -649,6 +649,7 @@ component Pane inherits Rectangle {
         Text { text: " ファイル (" + root.info.total + ")"; color: Theme.text; vertical-alignment: center; overflow: elide; }
         if root.info.selected != "" : Text { text: "   選択 "; color: Theme.text; vertical-alignment: center; }
         if root.info.selected != "" : Text { text: root.info.selected; color: Theme.key; font-weight: 700; vertical-alignment: center; }
+        if root.info.incomplete : Text { text: "   一部読み取り不可"; color: Theme.key; vertical-alignment: center; }
         if root.info.filter != "" : Text { text: "   フィルター "; color: Theme.text; vertical-alignment: center; }
         if root.info.filter != "" : Text { text: root.info.filter; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
         if root.info.compare != "" : Text { text: "   比較 "; color: Theme.text; vertical-alignment: center; }

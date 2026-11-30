@@ -42,10 +42,11 @@ impl Entry {
     }
 }
 /// Call on a thread with COM initialized (type names and icons come from the Shell).
-pub fn read(path: &Path, show_hidden: bool) -> Result<(PathBuf, Vec<Entry>), String> {
+pub fn read(path: &Path, show_hidden: bool) -> Result<(PathBuf, Vec<Entry>, bool), String> {
     let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let rows = entries(&canonical, show_hidden)?;
-    Ok((canonical, rows))
+    let Scan { rows, incomplete } = scan_partial(&canonical, show_hidden)?;
+    let rows = rows.into_iter().map(|raw| entry(&canonical, raw)).collect();
+    Ok((canonical, rows, incomplete))
 }
 /// What a folder read gives for one entry, before the Shell is asked for its type and icon.
 pub struct Raw {
@@ -55,11 +56,6 @@ pub struct Raw {
     pub attributes: u32,
     pub directory: bool,
 }
-/// The entries of `dir` without type names or icons (cheap enough to keep a whole tree).
-pub fn scan(dir: &Path, show_hidden: bool) -> Result<Vec<Raw>, String> {
-    scan_partial(dir, show_hidden).map(|result| result.rows)
-}
-
 pub fn scan_strict(dir: &Path, show_hidden: bool) -> Result<Vec<Raw>, String> {
     scan_dir(dir, show_hidden, true).map(|result| result.rows)
 }
@@ -111,12 +107,6 @@ fn scan_entries(
         });
     }
     Ok(scan)
-}
-fn entries(dir: &Path, show_hidden: bool) -> Result<Vec<Entry>, String> {
-    Ok(scan(dir, show_hidden)?
-        .into_iter()
-        .map(|raw| entry(dir, raw))
-        .collect())
 }
 /// The list entry for `raw` in `dir`. Call on a thread with COM initialized.
 pub fn entry(dir: &Path, raw: Raw) -> Entry {
@@ -816,10 +806,10 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("01高难度");
         fs::create_dir(&path).unwrap();
-        let result = scan(&dir, true);
+        let result = scan_partial(&dir, true);
         fs::remove_dir(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
-        let rows = result.unwrap();
+        let rows = result.unwrap().rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, OsString::from("01高难度"));
         assert_eq!(visible(&rows[0].name.to_string_lossy()), "01高难度");

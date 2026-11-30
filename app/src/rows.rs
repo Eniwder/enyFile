@@ -25,6 +25,7 @@ pub struct Snapshot {
     pub rows: Vec<Entry>,
     pub positions: Positions,
     pub volume: Option<Arc<listing::Volume>>,
+    pub incomplete: bool,
     /// All entries while a filter hides some, so changing the filter needs no disk read.
     pub unfiltered: Option<Arc<Vec<Entry>>>,
 }
@@ -41,6 +42,7 @@ impl Snapshot {
             rows,
             positions,
             volume,
+            incomplete: false,
             unfiltered: None,
         }
     }

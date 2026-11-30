@@ -9,8 +9,15 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    thread::JoinHandle,
     time::Duration,
 };
+
+const MAX_FOLDER_WORKERS: usize = 2;
+
+/// Kept across comparison sessions so a cancelled scan blocked in I/O still occupies a slot.
+#[derive(Default)]
+pub(super) struct FolderWorkers(Vec<JoinHandle<()>>);
 
 /// Ctrl+Shift+D: two panes compared row by row.
 pub(super) struct Comparing {
@@ -34,15 +41,64 @@ struct Matches {
     folders: compare::FolderStates,
 }
 
+type FolderPair = [Arc<PathBuf>; 2];
+type FolderReply = (Arc<PathBuf>, compare::FolderResult);
+
 struct FolderCheck {
     stop: Arc<AtomicBool>,
-    results: mpsc::Receiver<(Arc<PathBuf>, compare::FolderResult)>,
+    pairs: Arc<Mutex<std::vec::IntoIter<FolderPair>>>,
+    show_hidden: bool,
+    sender: Option<mpsc::Sender<FolderReply>>,
+    results: mpsc::Receiver<FolderReply>,
     timer: slint::Timer,
+}
+
+impl FolderCheck {
+    fn new(pairs: Vec<FolderPair>, show_hidden: bool) -> Self {
+        let (sender, results) = mpsc::channel();
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            pairs: Arc::new(Mutex::new(pairs.into_iter())),
+            show_hidden,
+            sender: Some(sender),
+            results,
+            timer: slint::Timer::default(),
+        }
+    }
+
+    fn start_available(&mut self, workers: &mut FolderWorkers) {
+        let Some(sender) = &self.sender else { return };
+        workers.0.retain(|worker| !worker.is_finished());
+        let remaining = self.pairs.lock().unwrap().len();
+        if remaining == 0 {
+            self.sender = None;
+            return;
+        }
+        // A slow folder can occupy one worker while the other completes later rows.
+        for _ in 0..remaining.min(MAX_FOLDER_WORKERS - workers.0.len()) {
+            let (pairs, tx, stop) = (self.pairs.clone(), sender.clone(), self.stop.clone());
+            let show_hidden = self.show_hidden;
+            workers.0.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Some([a, b]) = pairs.lock().unwrap().next() else {
+                        break;
+                    };
+                    let Some(result) = compare::compare_children(&a, &b, show_hidden, &stop) else {
+                        break;
+                    };
+                    if tx.send((a, result)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
 }
 
 impl Drop for FolderCheck {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        *self.pairs.lock().unwrap() = Vec::new().into_iter();
     }
 }
 
@@ -201,32 +257,11 @@ impl Controller {
                 .map(|[a, _]| (a.clone(), compare::FolderState::Pending))
                 .collect();
             if !pairs.is_empty() {
-                let (tx, results) = mpsc::channel();
-                let stop = Arc::new(AtomicBool::new(false));
                 let show_hidden = c.panes.iter().all(|&p| self.config.show_hidden[p]);
-                // A slow folder can occupy one worker while the other completes later rows.
-                let workers = pairs.len().min(2);
-                let pairs = Arc::new(Mutex::new(pairs.into_iter()));
-                for _ in 0..workers {
-                    let (pairs, tx, stop) = (pairs.clone(), tx.clone(), stop.clone());
-                    std::thread::spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            let pair = pairs.lock().unwrap().next();
-                            let Some([a, b]) = pair else { break };
-                            let Some(result) =
-                                compare::compare_children(&a, &b, show_hidden, &stop)
-                            else {
-                                break;
-                            };
-                            if tx.send((a, result)).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                }
-                let timer = slint::Timer::default();
+                let mut check = FolderCheck::new(pairs, show_hidden);
+                check.start_available(&mut self.compare_workers);
                 // Apply completed checks in order, batching bursts into one redraw.
-                timer.start(
+                check.timer.start(
                     slint::TimerMode::Repeated,
                     Duration::from_millis(40),
                     || {
@@ -235,18 +270,21 @@ impl Controller {
                         }
                     },
                 );
-                c.checking = Some(FolderCheck {
-                    stop,
-                    results,
-                    timer,
-                });
+                c.checking = Some(check);
             }
             Matches {
                 pairs: matches,
                 folders: states,
             }
         });
-        let (aligned, shown) = compare::align(base, &matches.pairs, c.only_diff, &matches.folders);
+        let incomplete = c.base.each_ref().map(|snapshot| snapshot.incomplete);
+        let (aligned, shown) = compare::align(
+            base,
+            &matches.pairs,
+            c.only_diff,
+            &matches.folders,
+            incomplete,
+        );
         c.counts = aligned.counts;
         c.pending = aligned.pending;
         c.unreadable = aligned.unreadable;
@@ -291,11 +329,12 @@ impl Controller {
         for (s, rows) in shown.into_iter().enumerate() {
             let p = c.panes[s];
             let base = &c.base[s];
-            let snapshot = Snapshot::new(
+            let mut snapshot = Snapshot::new(
                 base.dir.clone(),
                 rows.into_iter().cloned().collect(),
                 base.volume.clone(),
             );
+            snapshot.incomplete = base.incomplete;
             let model = &self.panes[p].model;
             let old = model.selection.borrow().clone();
             let mut selection = Selection::only(
@@ -347,10 +386,11 @@ impl Controller {
             Some(Matches {
                 folders: states, ..
             }),
-        ) = (&c.checking, &mut c.matches)
+        ) = (&mut c.checking, &mut c.matches)
         else {
             return;
         };
+        check.start_available(&mut self.compare_workers);
         let mut updated = false;
         loop {
             match check.results.try_recv() {
@@ -417,5 +457,57 @@ impl Controller {
             self.paint(p);
         }
         self.message("比較を終了しました");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn only_latest_check_starts_when_a_worker_slot_opens() {
+        let mut workers = FolderWorkers::default();
+        let mut release = Vec::new();
+        for _ in 0..MAX_FOLDER_WORKERS {
+            let (tx, rx) = mpsc::channel::<()>();
+            release.push(tx);
+            workers.0.push(std::thread::spawn(move || {
+                let _ = rx.recv();
+            }));
+        }
+        let pair = |name| [Arc::new(PathBuf::from(name)), Arc::new(PathBuf::new())];
+        let mut old = FolderCheck::new(vec![pair("old")], false);
+        old.start_available(&mut workers);
+        assert_eq!(workers.0.len(), MAX_FOLDER_WORKERS);
+        let abandoned = old.pairs.clone();
+        let stopped = old.stop.clone();
+        drop(old);
+        assert!(stopped.load(Ordering::Relaxed));
+        assert_eq!(abandoned.lock().unwrap().len(), 0);
+
+        let latest = pair("latest");
+        let mut current = FolderCheck::new(vec![latest.clone()], false);
+        current.start_available(&mut workers);
+        assert!(matches!(
+            current.results.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(workers.0.len(), MAX_FOLDER_WORKERS);
+
+        drop(release.pop());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !workers.0.last().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        current.start_available(&mut workers);
+        let (path, _) = current
+            .results
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(path, latest[0]);
+        assert_eq!(workers.0.len(), MAX_FOLDER_WORKERS);
+        assert!(!workers.0[0].is_finished());
     }
 }

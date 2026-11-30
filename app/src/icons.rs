@@ -513,7 +513,7 @@ mod tests {
                 .unwrap();
         };
         let load = || {
-            let (_, rows) = crate::listing::read(&dir, false).unwrap();
+            let (_, rows, _) = crate::listing::read(&dir, false).unwrap();
             let key = rows
                 .into_iter()
                 .find(|row| row.name == "program.lnk")
