@@ -50,16 +50,22 @@ $config = @{ theme = 'dark'; places = @{ desktop = (Join-Path $data 'left\Folder
 Add-Type -AssemblyName System.Windows.Forms
 $savedText = $null
 try { if ([Windows.Forms.Clipboard]::ContainsText()) { $savedText = [Windows.Forms.Clipboard]::GetText() } } catch {}
-$log = Join-Path $root 'results\app-smoke.txt'
+$log = Join-Path $root ('results\app-smoke-' + [Guid]::NewGuid().ToString('N') + '.txt')
 New-Item -ItemType Directory -Path (Split-Path $log) -Force | Out-Null
 # CARGO_TARGET_DIR lets checks run while the usual build of the app is open.
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $PSScriptRoot 'target' }
 $exe = Join-Path $target 'release\enyfile.exe'
 try {
-    $p = Start-Process -FilePath $exe -ArgumentList @('--smoke', "`"$data`"", "`"$log`"") -PassThru
+    $p = Start-Process -FilePath $exe -ArgumentList @('--smoke', "`"$data`"", "`"$log`"") -PassThru -ErrorAction Stop
     if (-not $p.WaitForExit(120000)) { $p.Kill(); throw 'Smoke timeout' }
 } finally {
     try { if ($null -ne $savedText) { [Windows.Forms.Clipboard]::SetText($savedText) } else { [Windows.Forms.Clipboard]::Clear() } } catch {}
 }
-Get-Content -LiteralPath $log -Encoding UTF8
-if (-not (Select-String -LiteralPath $log -Pattern '^PASS all$' -Quiet)) { throw 'Smoke failed' }
+Write-Host "Smoke log: $log"
+$lines = if (Test-Path -LiteralPath $log -PathType Leaf) {
+    Get-Content -LiteralPath $log -Encoding UTF8 -ErrorAction Stop
+}
+$lines | Write-Output
+if ($p.ExitCode -ne 0 -or ($lines | Select-Object -Last 1) -cne 'PASS all') {
+    throw "Smoke failed (exit code $($p.ExitCode))"
+}

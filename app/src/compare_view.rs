@@ -26,11 +26,12 @@ pub(super) struct Comparing {
     folder_states: Option<compare::FolderStates>,
     pub(super) counts: [usize; 4],
     pub(super) pending: usize,
+    unreadable: usize,
 }
 
 struct FolderCheck {
     stop: Arc<AtomicBool>,
-    results: mpsc::Receiver<(Arc<PathBuf>, bool)>,
+    results: mpsc::Receiver<(Arc<PathBuf>, compare::FolderResult)>,
     timer: slint::Timer,
 }
 
@@ -55,7 +56,12 @@ impl Controller {
                 } else {
                     String::new()
                 };
-                format!("-{old} +{new} ≠{differ} ={same}{pending}{only}")
+                let unreadable = if c.unreadable > 0 {
+                    format!(" 確認不能 {}", c.unreadable)
+                } else {
+                    String::new()
+                };
+                format!("-{old} +{new} ≠{differ} ={same}{pending}{unreadable}{only}")
             }
             None => String::new(),
         }
@@ -157,6 +163,7 @@ impl Controller {
             folder_states: None,
             counts: [0; 4],
             pending: 0,
+            unreadable: 0,
         });
         // Both sides by name, so the rows line up; the reply of the sort compares.
         for p in panes {
@@ -199,8 +206,12 @@ impl Controller {
                         while !stop.load(Ordering::Relaxed) {
                             let pair = pairs.lock().unwrap().next();
                             let Some([a, b]) = pair else { break };
-                            let changed = compare::children_differ(&a, &b, show_hidden, &stop);
-                            if tx.send((a, changed)).is_err() {
+                            let Some(result) =
+                                compare::compare_children(&a, &b, show_hidden, &stop)
+                            else {
+                                break;
+                            };
+                            if tx.send((a, result)).is_err() {
                                 break;
                             }
                         }
@@ -229,6 +240,7 @@ impl Controller {
             compare::align(&c.base[0].rows, &c.base[1].rows, c.only_diff, folders);
         c.counts = aligned.counts;
         c.pending = aligned.pending;
+        c.unreadable = aligned.unreadable;
         let aligned = Rc::new(aligned);
         let panes = c.panes;
         if panes.iter().all(|&p| {
@@ -323,12 +335,12 @@ impl Controller {
         let mut updated = false;
         loop {
             match check.results.try_recv() {
-                Ok((path, true)) => {
-                    states.insert(path, compare::FolderState::Changed);
-                    updated = true;
-                }
-                Ok((path, false)) => {
-                    states.remove(&path);
+                Ok((path, result)) => {
+                    if result == compare::FolderResult::default() {
+                        states.remove(&path);
+                    } else {
+                        states.insert(path, compare::FolderState::Checked(result));
+                    }
                     updated = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,

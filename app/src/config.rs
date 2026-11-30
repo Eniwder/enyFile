@@ -11,7 +11,10 @@
 //! A missing place falls back to the Windows known folder (including OneDrive redirection).
 use crate::{agent, theme};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 pub const PLACES: [&str; 5] = ["desktop", "documents", "pictures", "videos", "music"];
 /// Optional list columns, in `Config::columns` order.
@@ -33,7 +36,7 @@ pub struct Bookmark {
 }
 pub struct Config {
     file: PathBuf,
-    raw: Value,
+    saved_settings: Value,
     /// What `load` had to do about the file, for the history line at startup.
     pub notice: Option<String>,
     /// The file could not be read: saving would replace settings that may still be there.
@@ -118,20 +121,44 @@ pub fn known_folder(index: usize) -> Option<PathBuf> {
     }
 }
 
+fn hidden_flags(value: &Value) -> [bool; 4] {
+    // Older files stored one flag for both panes.
+    if let Some(flag) = value.as_bool() {
+        return [flag; 4];
+    }
+    std::array::from_fn(|i| value[i].as_bool().unwrap_or(false))
+}
+
+// Keep the lock file beside the JSON: replacing the JSON must not replace the lock.
+fn lock_settings(file: &Path) -> io::Result<fs::File> {
+    if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(file.with_extension("json.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 impl Config {
     /// A missing file gives the defaults; it is created on the first save. A file that is not
     /// valid settings is set aside first (`config.json.broken-<time>`), so a save never
     /// overwrites what the user may want back; one that cannot be read at all (locked, no
     /// access) is never overwritten in this session. `notice` says what happened.
     pub fn load(file: PathBuf) -> Self {
-        let (raw, notice, blocked) = match std::fs::read(&file) {
+        let lock = lock_settings(&file);
+        let (raw, notice, blocked) = match fs::read(&file) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(raw) if raw.is_object() => (raw, None, false),
                 _ => {
                     let now = jiff::ZonedDateTime::now();
                     let stamp = now.strftime("%Y%m%d-%H%M%S");
                     let aside = file.with_extension(format!("json.broken-{stamp}"));
-                    match std::fs::rename(&file, &aside) {
+                    match lock.and_then(|_lock| fs::rename(&file, &aside)) {
                         Ok(()) => (
                             json!({}),
                             Some(format!(
@@ -160,6 +187,7 @@ impl Config {
             ),
         };
         let mut config = Self::from_value(file, raw);
+        config.saved_settings = config.settings();
         config.notice = notice;
         config.blocked = blocked;
         config
@@ -201,14 +229,7 @@ impl Config {
             .as_f64()
             .map_or(0.42, |v| v as f32)
             .clamp(0.1, 0.85);
-        // Older files stored one flag for both panes.
-        let show_hidden = match &raw["show_hidden"] {
-            Value::Bool(b) => [*b; 4],
-            Value::Array(a) => {
-                [0, 1, 2, 3].map(|i| a.get(i).and_then(Value::as_bool).unwrap_or(false))
-            }
-            _ => [false; 4],
-        };
+        let show_hidden = hidden_flags(&raw["show_hidden"]);
         let panes = raw["panes"].as_u64().map_or(2, |n| n as usize).clamp(2, 4);
         // "show_attributes" is the older single switch for the attribute column.
         let attributes = raw["show_attributes"].as_bool().unwrap_or(true);
@@ -327,7 +348,7 @@ impl Config {
         let agent_memory_approved = agent["memory"].as_str().map(str::to_string);
         Self {
             file,
-            raw,
+            saved_settings: Value::Null,
             notice: None,
             blocked: false,
             places,
@@ -379,31 +400,25 @@ impl Config {
     pub fn place(&self, index: usize) -> Option<PathBuf> {
         self.places[index].clone().or_else(|| known_folder(index))
     }
-    /// Unset places are not written, so they keep following the Windows default.
-    pub fn save(&mut self) -> Result<(), String> {
-        if self.blocked {
-            return Err("起動時に設定ファイルを読めなかったため、上書きしません".into());
-        }
+    fn settings(&self) -> Value {
+        let mut settings = json!({});
         let mut places = serde_json::Map::new();
         for (key, place) in PLACES.iter().zip(&self.places) {
             if let Some(path) = place {
                 places.insert(key.to_string(), json!(path.to_string_lossy()));
             }
         }
-        self.raw["places"] = Value::Object(places);
+        settings["places"] = Value::Object(places);
         let round = |v: f32| (v as f64 * 1000.0).round() / 1000.0;
-        self.raw["split"] = json!(round(self.split));
-        self.raw["split3_columns"] = json!(self.split3_columns.map(round));
-        self.raw["split3_rows"] = json!(self.split3_rows.map(round));
-        self.raw["split4"] = json!(self.split4.map(round));
-        self.raw["agent_split"] = json!(round(self.agent_split));
-        self.raw["show_hidden"] = json!(self.show_hidden);
-        self.raw["panes"] = json!(self.panes);
-        self.raw["three_columns"] = json!(self.three_columns);
-        self.raw
-            .as_object_mut()
-            .map(|o| o.remove("show_attributes"));
-        self.raw["columns"] = Value::Object(
+        settings["split"] = json!(round(self.split));
+        settings["split3_columns"] = json!(self.split3_columns.map(round));
+        settings["split3_rows"] = json!(self.split3_rows.map(round));
+        settings["split4"] = json!(self.split4.map(round));
+        settings["agent_split"] = json!(round(self.agent_split));
+        settings["show_hidden"] = json!(self.show_hidden);
+        settings["panes"] = json!(self.panes);
+        settings["three_columns"] = json!(self.three_columns);
+        settings["columns"] = Value::Object(
             COLUMNS
                 .iter()
                 .zip(self.columns)
@@ -416,8 +431,8 @@ impl Config {
                 start.insert(side.to_string(), json!(path.to_string_lossy()));
             }
         }
-        self.raw["start"] = Value::Object(start);
-        self.raw["opacity"] = json!((self.opacity as f64 * 100.0).round() / 100.0);
+        settings["start"] = Value::Object(start);
+        settings["opacity"] = json!((self.opacity as f64 * 100.0).round() / 100.0);
         // Only what differs from the defaults, so improved defaults still reach old configs.
         let mut colors = serde_json::Map::new();
         for ((key, _, default), color) in theme::BASE.iter().zip(&self.colors) {
@@ -425,33 +440,31 @@ impl Config {
                 colors.insert(key.to_string(), json!(theme::hex(*color)));
             }
         }
-        self.raw["colors"] = Value::Object(colors);
-        if self.extension_colors == default_extensions() {
-            self.raw.as_object_mut().map(|o| o.remove("ext_colors"));
-        } else {
-            self.raw["ext_colors"] = Value::Array(
+        settings["colors"] = Value::Object(colors);
+        if self.extension_colors != default_extensions() {
+            settings["ext_colors"] = Value::Array(
                 self.extension_colors
                     .iter()
                     .map(|(e, c)| json!({ "exts": e, "color": theme::hex(*c) }))
                     .collect(),
             );
         }
-        self.raw["font"] = json!({ "family": self.font_family, "size": self.font_size });
-        self.raw["intra_pane_move"] = json!(self.intra_pane_move);
-        self.raw["drives_in_toolbar"] = json!(self.drives_in_toolbar);
-        self.raw["pane_drag_drop"] = json!(self.pane_drag_drop);
-        self.raw["search_links"] = json!(self.search_links);
-        self.raw["drive_dirs"] = Value::Object(
+        settings["font"] = json!({ "family": self.font_family, "size": self.font_size });
+        settings["intra_pane_move"] = json!(self.intra_pane_move);
+        settings["drives_in_toolbar"] = json!(self.drives_in_toolbar);
+        settings["pane_drag_drop"] = json!(self.pane_drag_drop);
+        settings["search_links"] = json!(self.search_links);
+        settings["drive_dirs"] = Value::Object(
             self.drive_dirs
                 .iter()
                 .map(|(k, v)| (k.clone(), json!(v.to_string_lossy())))
                 .collect(),
         );
         if let Some(w) = self.window {
-            self.raw["window"] = json!({ "x": w.x, "y": w.y, "width": w.width, "height": w.height, "maximized": w.maximized });
+            settings["window"] = json!({ "x": w.x, "y": w.y, "width": w.width, "height": w.height, "maximized": w.maximized });
         }
         // Only Codex so far; "cli" names the CLI the other keys are for, or "none".
-        self.raw["agent"] = json!({
+        settings["agent"] = json!({
             "cli": if self.agent_enabled { "codex" } else { "none" },
             "path": self.agent_path.as_ref().map_or(String::new(), |p| p.to_string_lossy().into_owned()),
             "access": self.agent_access.key(),
@@ -459,33 +472,111 @@ impl Config {
             "panes": self.agent_panes,
         });
         if let Some(memory) = &self.agent_memory_approved {
-            self.raw["agent"]["memory"] = json!(memory);
+            settings["agent"]["memory"] = json!(memory);
         }
-        self.raw["bookmarks"] = Value::Array(
+        settings["bookmarks"] = Value::Array(
             self.bookmarks
                 .iter()
                 .map(|b| json!({ "name": b.name, "path": b.path.to_string_lossy() }))
                 .collect(),
         );
-        if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        settings
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        if self.blocked {
+            return Err("起動時に設定ファイルを読めなかったため、上書きしません".into());
         }
-        let text = serde_json::to_string_pretty(&self.raw).map_err(|e| e.to_string())?;
-        // Write then rename, so a crash never leaves a half-written settings file.
-        let temp = self.file.with_extension("json.tmp");
-        std::fs::write(&temp, text).map_err(|e| e.to_string())?;
-        // A scanner or indexer may hold the file for a moment: retry briefly.
-        let mut attempt = 0;
-        loop {
-            match std::fs::rename(&temp, &self.file) {
-                Ok(()) => return Ok(()),
-                Err(e) if attempt >= 20 => return Err(e.to_string()),
-                Err(_) => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+        let current = self.settings();
+        let _lock = lock_settings(&self.file).map_err(|e| e.to_string())?;
+        let mut latest: Value = match fs::read(&self.file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+            Err(e) => return Err(e.to_string()),
+        };
+        let latest = latest
+            .as_object_mut()
+            .ok_or("設定ファイルが JSON オブジェクトではありません")?;
+        let before = self.saved_settings.as_object().unwrap();
+        let after = current.as_object().unwrap();
+        for key in before
+            .keys()
+            .chain(after.keys().filter(|key| !before.contains_key(*key)))
+        {
+            let old = before.get(key);
+            let new = after.get(key);
+            if old == new {
+                continue;
+            }
+            match key.as_str() {
+                // These objects contain independently editable settings.
+                "places" | "start" | "columns" | "colors" | "font" | "agent" => {
+                    let old = old.and_then(Value::as_object).unwrap();
+                    let new = new.and_then(Value::as_object).unwrap();
+                    let entry = latest.entry(key.clone()).or_insert_with(|| json!({}));
+                    if !entry.is_object() {
+                        *entry = json!({});
+                    }
+                    let target = entry.as_object_mut().unwrap();
+                    for field in old
+                        .keys()
+                        .chain(new.keys().filter(|field| !old.contains_key(*field)))
+                    {
+                        if old.get(field) != new.get(field) {
+                            match new.get(field) {
+                                Some(value) => {
+                                    target.insert(field.clone(), value.clone());
+                                }
+                                None => {
+                                    target.remove(field);
+                                }
+                            }
+                        }
+                    }
                 }
+                "show_hidden" => {
+                    let old = hidden_flags(old.unwrap());
+                    let new = hidden_flags(new.unwrap());
+                    let mut flags = latest.get(key).map_or([false; 4], hidden_flags);
+                    for i in 0..flags.len() {
+                        if old[i] != new[i] {
+                            flags[i] = new[i];
+                        }
+                    }
+                    latest.insert(key.clone(), json!(flags));
+                }
+                _ => match new {
+                    Some(value) => {
+                        latest.insert(key.clone(), value.clone());
+                    }
+                    None => {
+                        latest.remove(key);
+                    }
+                },
             }
         }
+        let text = serde_json::to_string_pretty(latest).map_err(|e| e.to_string())?;
+        // The sidecar lock protects the whole read/modify/replace, including the temp file.
+        let temp = self
+            .file
+            .with_extension(format!("json.{}.tmp", std::process::id()));
+        let result = (|| -> io::Result<()> {
+            fs::write(&temp, text)?;
+            // A scanner or indexer may hold the file for a moment: retry briefly.
+            for _ in 0..20 {
+                if fs::rename(&temp, &self.file).is_ok() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            fs::rename(&temp, &self.file)
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&temp);
+            return Err(e.to_string());
+        }
+        self.saved_settings = current;
+        Ok(())
     }
 }
 
@@ -522,6 +613,58 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn stale_instances_save_only_their_changes() {
+        let dir = std::env::temp_dir().join(format!("enyfile-config-merge-{}", std::process::id()));
+        let file = dir.join("config.json");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            &file,
+            r#"{"agent":{"other":true},"places":{"desktop":"D:/Desktop"},"theme":"dark"}"#,
+        )
+        .unwrap();
+
+        let mut first = Config::load(file.clone());
+        let mut second = Config::load(file.clone());
+        first.agent_memory_approved = Some("approved".into());
+        first.places[0] = None;
+        first.opacity = 0.75;
+        first.show_hidden[0] = true;
+        first.save().unwrap();
+
+        second.agent_enabled = false;
+        second.places[4] = Some("D:/Music".into());
+        second.opacity = 0.8;
+        second.show_hidden[1] = true;
+        second.bookmarks.push(Bookmark {
+            name: "Music".into(),
+            path: "D:/Music".into(),
+        });
+        second.save().unwrap();
+
+        first.search_links = true;
+        first.save().unwrap();
+        let latest = Config::load(file.clone());
+        assert_eq!(latest.opacity, 0.8);
+        assert_eq!(latest.show_hidden, [true, true, false, false]);
+        assert!(latest.search_links);
+        assert!(!latest.agent_enabled);
+        assert_eq!(latest.agent_memory_approved.as_deref(), Some("approved"));
+        assert_eq!(latest.places[0], None);
+        assert_eq!(latest.places[4], Some("D:/Music".into()));
+        assert_eq!(latest.bookmarks, second.bookmarks);
+        let raw: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["agent"]["other"], true);
+        assert_eq!(raw["theme"], "dark");
+
+        fs::write(&file, "{invalid").unwrap();
+        second.opacity = 0.9;
+        assert!(second.save().is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{invalid");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn roundtrip_keeps_unknown_keys_and_defaults() {
         let dir = std::env::temp_dir().join(format!("enyfile-config-{}", std::process::id()));
@@ -565,9 +708,10 @@ mod tests {
         assert!(!again.drives_in_toolbar);
         assert!(again.pane_drag_drop);
         assert!(again.intra_pane_move);
-        assert_eq!(again.raw["theme"], "dark");
+        let raw: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["theme"], "dark");
         assert!(
-            again.raw["places"].get("desktop").is_none(),
+            raw["places"].get("desktop").is_none(),
             "defaults are not written"
         );
         assert_eq!(again.place(2), Some(PathBuf::from(r"E:\写真")));

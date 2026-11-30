@@ -57,17 +57,34 @@ pub struct Raw {
 }
 /// The entries of `dir` without type names or icons (cheap enough to keep a whole tree).
 pub fn scan(dir: &Path, show_hidden: bool) -> Result<Vec<Raw>, String> {
-    scan_entries(fs::read_dir(dir).map_err(|e| e.to_string())?, show_hidden)
+    scan_dir(dir, show_hidden, false)
+}
+
+pub fn scan_strict(dir: &Path, show_hidden: bool) -> Result<Vec<Raw>, String> {
+    scan_dir(dir, show_hidden, true)
+}
+
+fn scan_dir(dir: &Path, show_hidden: bool, strict: bool) -> Result<Vec<Raw>, String> {
+    scan_entries(
+        fs::read_dir(dir).map_err(|e| e.to_string())?,
+        show_hidden,
+        strict,
+    )
 }
 fn scan_entries(
     entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
     show_hidden: bool,
+    strict: bool,
 ) -> Result<Vec<Raw>, String> {
     let mut rows = Vec::new();
     for entry in entries {
         // An entry can vanish between enumeration and stat; skip it rather than fail the folder.
         let entry = entry.map_err(|e| e.to_string())?;
-        let Ok(meta) = entry.metadata() else { continue };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if strict => return Err(e.to_string()),
+            Err(_) => continue,
+        };
         if !show_hidden && meta.file_attributes() & 0x2 != 0 {
             continue;
         }
@@ -598,7 +615,7 @@ mod tests {
                 "enumeration disconnected",
             )))
         });
-        assert!(super::scan_entries(entries, false).is_err());
+        assert!(super::scan_entries(entries, false, false).is_err());
         assert_eq!(calls, 1);
     }
     use super::*;

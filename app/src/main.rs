@@ -38,10 +38,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc, Condvar, Mutex,
-        mpsc,
-    },
+    sync::{Arc, Condvar, Mutex, mpsc},
     time::{Duration, Instant},
 };
 use windows::Win32::Foundation::HWND;

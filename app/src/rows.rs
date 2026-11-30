@@ -313,6 +313,7 @@ impl RowsModel {
             compare: diff.is_some(),
             diff: diff.map_or(0, |d| d.kind),
             diff_pending: diff.is_some_and(|d| d.pending),
+            diff_unreadable: diff.is_some_and(|d| d.unreadable),
             size_diff: diff.is_some_and(|d| d.size),
             time_diff: diff.is_some_and(|d| d.time),
             attr_diff: diff.is_some_and(|d| d.attr),

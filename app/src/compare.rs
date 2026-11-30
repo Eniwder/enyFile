@@ -18,7 +18,7 @@ const FILE_DIFF_ATTRIBUTES: u32 = 0x27;
 #[derive(Clone, Copy)]
 pub enum FolderState {
     Pending,
-    Changed,
+    Checked(FolderResult),
 }
 
 pub type FolderStates = HashMap<Arc<PathBuf>, FolderState>;
@@ -45,50 +45,81 @@ pub fn folder_pairs(old: &[Entry], new: &[Entry]) -> Vec<[Arc<PathBuf>; 2]> {
     pairs
 }
 
-pub fn children_differ(old: &Path, new: &Path, show_hidden: bool, stop: &AtomicBool) -> bool {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FolderResult {
+    pub changed: bool,
+    pub unreadable: bool,
+}
+
+pub fn compare_children(
+    old: &Path,
+    new: &Path,
+    show_hidden: bool,
+    stop: &AtomicBool,
+) -> Option<FolderResult> {
+    let reparse = FILE_ATTRIBUTE_REPARSE_POINT.0;
+    let attributes = |dir: &Path| std::fs::symlink_metadata(dir).map(|m| m.file_attributes());
     let children = |dir: &Path| {
-        // Check again at the point of use, in case a folder was replaced after listing.
-        let attributes = std::fs::symlink_metadata(dir).ok()?.file_attributes();
-        if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-            return None;
-        }
-        let mut rows: Vec<_> = listing::scan(dir, show_hidden)
-            .ok()?
+        let mut rows: Vec<_> = listing::scan_strict(dir, show_hidden)?
             .into_iter()
             .map(|row| (row.name.to_string_lossy().to_lowercase(), row))
             .collect();
         rows.sort_unstable_by(|(a, ar), (b, br)| a.cmp(b).then_with(|| ar.name.cmp(&br.name)));
-        Some(rows)
+        Ok::<_, String>(rows)
     };
+    let mut result = FolderResult::default();
     let mut pending = vec![(old.to_path_buf(), new.to_path_buf())];
     while let Some((old, new)) = pending.pop() {
         if stop.load(AtomicOrdering::Relaxed) {
-            return false;
+            return None;
         }
-        let (Some(a), Some(b)) = (children(&old), children(&new)) else {
+        // A folder may have been replaced by a link after it was listed.
+        let (a, b) = (attributes(&old), attributes(&new));
+        if a.is_err() || b.is_err() {
+            result.unreadable = true;
+        } else if a.is_ok_and(|attr| attr & reparse != 0) || b.is_ok_and(|attr| attr & reparse != 0)
+        {
             continue;
-        };
-        if a.len() != b.len() {
-            return true;
+        } else if let (Ok(a), Ok(b)) = (children(&old), children(&new)) {
+            let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+            while let (Some((an, _)), Some((bn, _))) = (a.peek(), b.peek()) {
+                match an.cmp(bn) {
+                    Ordering::Less => {
+                        result.changed = true;
+                        a.next();
+                    }
+                    Ordering::Greater => {
+                        result.changed = true;
+                        b.next();
+                    }
+                    Ordering::Equal => {
+                        let (_, a) = a.next().unwrap();
+                        let (_, b) = b.next().unwrap();
+                        let attr_diff = a.attributes ^ b.attributes;
+                        result.changed |= a.directory != b.directory
+                            || attr_diff & reparse != 0
+                            || (!a.directory
+                                && (a.size != b.size
+                                    || time_differs(a.modified, b.modified)
+                                    || attr_diff & FILE_DIFF_ATTRIBUTES != 0));
+                        if a.directory
+                            && b.directory
+                            && (a.attributes | b.attributes) & reparse == 0
+                        {
+                            pending.push((old.join(a.name), new.join(b.name)));
+                        }
+                    }
+                }
+            }
+            result.changed |= a.peek().is_some() || b.peek().is_some();
+        } else {
+            result.unreadable = true;
         }
-        for ((an, a), (bn, b)) in a.into_iter().zip(b) {
-            let attr_diff = a.attributes ^ b.attributes;
-            if an != bn
-                || a.directory != b.directory
-                || attr_diff & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-                || (!a.directory
-                    && (a.size != b.size
-                        || time_differs(a.modified, b.modified)
-                        || attr_diff & FILE_DIFF_ATTRIBUTES != 0))
-            {
-                return true;
-            }
-            if a.directory && a.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
-                pending.push((old.join(a.name), new.join(b.name)));
-            }
+        if result.changed && result.unreadable {
+            break;
         }
     }
-    false
+    Some(result)
 }
 
 /// How one row differs. `kind`: 0 same, 1 only on the new side ("+"), 2 only on the old
@@ -97,6 +128,7 @@ pub fn children_differ(old: &Path, new: &Path, show_hidden: bool, stop: &AtomicB
 pub struct Diff {
     pub kind: i32,
     pub pending: bool,
+    pub unreadable: bool,
     pub size: bool,
     pub time: bool,
     pub attr: bool,
@@ -111,6 +143,7 @@ pub struct Aligned {
     /// Rows only on the old side, only on the new side, differing, the same.
     pub counts: [usize; 4],
     pub pending: usize,
+    pub unreadable: usize,
 }
 impl Aligned {
     pub fn row_of(&self, side: usize, entry: usize) -> Option<usize> {
@@ -138,7 +171,12 @@ pub fn align(
                 let mut diff = differ(a, b);
                 match folders.get(&a.path) {
                     Some(FolderState::Pending) => diff.pending = true,
-                    Some(FolderState::Changed) => diff.kind = 3,
+                    Some(FolderState::Checked(result)) => {
+                        diff.unreadable = result.unreadable;
+                        if result.changed {
+                            diff.kind = 3;
+                        }
+                    }
                     None => {}
                 }
                 ([Some(a), Some(b)], diff)
@@ -183,10 +221,13 @@ pub fn align(
         };
         if diff.pending {
             aligned.pending += 1;
-        } else {
+        } else if !diff.unreadable || diff.kind != 0 {
             aligned.counts[count] += 1;
         }
-        if only_diff && diff.kind == 0 && !diff.pending {
+        if diff.unreadable {
+            aligned.unreadable += 1;
+        }
+        if only_diff && diff.kind == 0 && !diff.pending && !diff.unreadable {
             continue;
         }
         let row = aligned.pairs.len();
@@ -219,6 +260,7 @@ fn differ(a: &Entry, b: &Entry) -> Diff {
         time,
         attr,
         pending: false,
+        unreadable: false,
     }
 }
 
@@ -260,8 +302,10 @@ mod tests {
     ) -> FolderStates {
         folder_pairs(old, new)
             .into_iter()
-            .filter(|[a, b]| children_differ(a, b, show_hidden, stop))
-            .map(|[a, _]| (a, FolderState::Changed))
+            .filter_map(|[a, b]| {
+                let result = compare_children(&a, &b, show_hidden, stop)?;
+                (result != FolderResult::default()).then_some((a, FolderState::Checked(result)))
+            })
             .collect()
     }
 
@@ -323,6 +367,47 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_folders_stay_visible_with_or_without_known_differences() {
+        let root =
+            std::env::temp_dir().join(format!("enyfile-folder-unreadable-{}", std::process::id()));
+        let a = root.join("old");
+        let b = root.join("new");
+        std::fs::create_dir_all(&a).unwrap();
+        let mut old = [entry("folder", true, 0, 0)];
+        let mut new = [entry("folder", true, 0, 0)];
+        old[0].path = Arc::new(a.clone());
+        new[0].path = Arc::new(b.clone());
+        let stop = AtomicBool::new(false);
+        let folders = folder_changes(&old, &new, false, &stop);
+        let (aligned, _) = super::align(&old, &new, true, &folders);
+        assert_eq!(aligned.counts, [0; 4]);
+        assert_eq!(aligned.unreadable, 1);
+        assert_eq!(aligned.diffs[0].kind, 0);
+        assert!(aligned.diffs[0].unreadable);
+
+        // The roots are still readable. Opening the matched child itself fails on one side.
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        std::fs::create_dir_all(b.join("sub")).unwrap();
+        std::fs::write(a.join("added.txt"), "").unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(b.join("sub"))
+            .unwrap();
+        let folders = folder_changes(&old, &new, false, &stop);
+        let (aligned, _) = super::align(&old, &new, true, &folders);
+        assert_eq!(aligned.counts, [0, 0, 1, 0]);
+        assert_eq!(aligned.unreadable, 1);
+        assert_eq!(aligned.diffs[0].kind, 3);
+        assert!(aligned.diffs[0].unreadable);
+        drop(held);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rows_line_up_by_name() {
         let old = [
             entry("docs", true, 0, 0),
@@ -357,6 +442,7 @@ mod tests {
             Diff {
                 kind: 3,
                 pending: false,
+                unreadable: false,
                 size: true,
                 time: false,
                 attr: false
@@ -422,6 +508,7 @@ mod tests {
             Diff {
                 kind: 3,
                 pending: false,
+                unreadable: false,
                 size: false,
                 time: true,
                 attr: false
@@ -432,6 +519,7 @@ mod tests {
             Diff {
                 kind: 3,
                 pending: false,
+                unreadable: false,
                 size: false,
                 time: false,
                 attr: true
