@@ -94,8 +94,6 @@ pub struct Plan {
     pub ops: Vec<Op>,
     /// Source folders merged during a move, innermost first: removed if left empty.
     pub merged: Vec<PathBuf>,
-    /// Top-level results in the destination, to select after pasting.
-    pub targets: Vec<PathBuf>,
     pub skipped: bool,
 }
 
@@ -161,25 +159,16 @@ impl Planner<'_> {
         }
         Ok(self.names.get_mut(dir).unwrap())
     }
-    fn push(&mut self, source: &Path, dir: &Path, name: Option<String>, fresh: bool, top: bool) {
-        let op = Op {
+    fn push(&mut self, source: &Path, dir: &Path, name: Option<String>, fresh: bool) {
+        self.plan.ops.push(Op {
             source: source.to_path_buf(),
             dir: dir.to_path_buf(),
             name,
             fresh,
             overwrites: None,
-        };
-        if top {
-            self.plan.targets.push(op.target());
-        }
-        self.plan.ops.push(op);
+        });
     }
-    fn place(
-        &mut self,
-        source: &Path,
-        dir: &Path,
-        top: bool,
-    ) -> Result<Result<(), Cancelled>, String> {
+    fn place(&mut self, source: &Path, dir: &Path) -> Result<Result<(), Cancelled>, String> {
         let name = source
             .file_name()
             .ok_or_else(|| format!("{} は貼り付けできません", source.display()))?
@@ -195,7 +184,7 @@ impl Planner<'_> {
         let names = self.names(dir)?;
         if !names.contains(&fold(&name)) {
             names.insert(fold(&name));
-            self.push(source, dir, None, true, top);
+            self.push(source, dir, None, true);
             return Ok(Ok(()));
         }
         let target = dir.join(&name);
@@ -207,9 +196,7 @@ impl Planner<'_> {
             if !self.plan.moved {
                 let auto = auto_name(&name, from.directory, self.names(dir)?);
                 self.names(dir)?.insert(fold(&auto));
-                self.push(source, dir, Some(auto), true, top);
-            } else if top {
-                self.plan.targets.push(target);
+                self.push(source, dir, Some(auto), true);
             }
             return Ok(Ok(()));
         }
@@ -266,7 +253,7 @@ impl Planner<'_> {
                         "上書き元と上書き先を別のファイルと確認できません: {name}"
                     ));
                 }
-                self.push(source, dir, None, false, top);
+                self.push(source, dir, None, false);
                 self.plan.ops.last_mut().unwrap().overwrites = Some(Overwrite {
                     meta: to,
                     id: target_id,
@@ -274,7 +261,7 @@ impl Planner<'_> {
             }
             Answer::Rename(new) => {
                 self.names(dir)?.insert(fold(&new));
-                self.push(source, dir, Some(new), true, top);
+                self.push(source, dir, Some(new), true);
             }
             Answer::Merge if kind == Kind::Folder => {
                 let mut children: Vec<PathBuf> = std::fs::read_dir(source)
@@ -284,21 +271,18 @@ impl Planner<'_> {
                     .map_err(|e| format!("{}: {e}", source.display()))?;
                 children.sort();
                 for child in children {
-                    if let Err(c) = self.place(&child, &target, false)? {
+                    if let Err(c) = self.place(&child, &target)? {
                         return Ok(Err(c));
                     }
                 }
                 if self.plan.moved {
                     self.plan.merged.push(source.to_path_buf());
                 }
-                if top {
-                    self.plan.targets.push(target);
-                }
             }
             Answer::Replace if kind == Kind::Folder => {
                 self.plan.remove_ids.push(target_id);
                 self.plan.remove.push(target);
-                self.push(source, dir, None, false, top);
+                self.push(source, dir, None, false);
             }
             // Overwrite/merge across a file/folder mismatch is not offered; treat as skip.
             _ => self.plan.skipped = true,
@@ -327,7 +311,7 @@ pub fn plan(
         ids: crate::pathid::Idents::default(),
     };
     for source in sources {
-        if planner.place(source, dir, true)?.is_err() {
+        if planner.place(source, dir)?.is_err() {
             return Ok(None);
         }
     }
@@ -530,7 +514,6 @@ mod tests {
             ["Folder/inner.txt", "Folder/sub", "dst/a (3).txt"]
         );
         assert!(plan.remove.is_empty() && !plan.skipped && !plan.changed());
-        assert_eq!(plan.targets.len(), 2);
     }
     #[test]
     fn apply_to_all_cancel_and_replace() {

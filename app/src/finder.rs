@@ -136,7 +136,7 @@ struct Walk {
     items: Vec<Item>,
     /// The tree outgrew `limit`: nothing is kept and each query walks again.
     overflow: bool,
-    /// Folders omitted from this walk, reported on every query using its index.
+    /// Folders that could not be read completely, reported on every query using this index.
     unreadable: usize,
     query: Option<Query>,
 }
@@ -227,9 +227,12 @@ impl Walk {
     }
     /// Reads one folder: kept for later queries, or matched right away past the limit.
     fn read(&mut self, dir: PathBuf) -> bool {
-        // Unreadable folders (access denied, vanished) are skipped, as Explorer's search does.
-        let rows = match listing::scan(&dir, self.show_hidden) {
-            Ok(rows) => rows,
+        // Keep readable entries even when some metadata is unavailable.
+        let rows = match listing::scan_partial(&dir, self.show_hidden) {
+            Ok(scan) => {
+                self.unreadable += usize::from(scan.incomplete);
+                scan.rows
+            }
             Err(_) => {
                 self.unreadable += 1;
                 return true;

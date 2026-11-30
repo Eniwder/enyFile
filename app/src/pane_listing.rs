@@ -3,7 +3,7 @@ use crate::{
     listing::Selection,
     rows::{Snapshot, Special},
 };
-use std::sync::Arc;
+use std::{collections::HashSet, ffi::OsString, sync::Arc};
 
 impl Pane {
     pub(super) fn apply_listing(
@@ -16,7 +16,11 @@ impl Pane {
         let old_current = self.model.selection.borrow().current;
         // Opened with no item to show: the cursor starts on "..".
         let entered = matches!(&mode, Mode::New(None));
-        let made = matches!(&mode, Mode::Made(_));
+        let pasted = match &mode {
+            Mode::Pasted(targets) if !changed => pasted_selection(data, targets),
+            _ => None,
+        };
+        let focus_result = matches!(&mode, Mode::Made(_)) || pasted.is_some();
         // A focus-triggered reload can finish between the two clicks. Keep the
         // existing TouchAreas when each row still represents the same item;
         // resetting the model would discard their press/double-click state.
@@ -34,7 +38,7 @@ impl Pane {
         };
         // Comparing: this pane shows its plain list until `recompare` lines it up again.
         *self.model.compare.borrow_mut() = None;
-        let restore = self.restore_listing_selection(mode, old, data, changed);
+        let restore = pasted.or_else(|| self.restore_listing_selection(mode, old, data, changed));
         let mut selection = restore
             .as_ref()
             .map(|s| s.selection.clone())
@@ -69,7 +73,7 @@ impl Pane {
         let drives = self.model.drives.borrow().len();
         let special = if data.offset() == 1 && data.rows.is_empty() {
             Some(Special::Parent)
-        } else if made {
+        } else if focus_result {
             None
         } else if changed {
             (entered && data.offset() == 1).then_some(Special::Parent)
@@ -125,7 +129,7 @@ impl Pane {
                 self.back.push(old);
                 saved
             }
-            Mode::Refresh | Mode::Automatic | Mode::Sort => Some(old),
+            Mode::Refresh | Mode::Automatic | Mode::Sort | Mode::Pasted(_) => Some(old),
             Mode::Made(path) => Some(Saved {
                 path: data.dir.clone(),
                 selection: Selection::only([path.clone()]),
@@ -133,24 +137,6 @@ impl Pane {
                 anchor: Some(path),
             }),
             Mode::Return(saved) => Some(saved),
-            Mode::Pasted(before, targets) => {
-                let added: Vec<_> = data
-                    .rows
-                    .iter()
-                    .filter(|e| !before.contains_key(&e.path) || targets.contains(&e.path))
-                    .map(|e| e.path.clone())
-                    .collect();
-                if added.is_empty() {
-                    Some(old)
-                } else {
-                    Some(Saved {
-                        path: data.dir.clone(),
-                        current: added.first().cloned(),
-                        anchor: added.first().cloned(),
-                        selection: Selection::only(added),
-                    })
-                }
-            }
             Mode::New(focus) => {
                 if !changed {
                     return Some(old);
@@ -167,5 +153,68 @@ impl Pane {
                 })
             }
         }
+    }
+}
+
+fn pasted_selection(data: &Snapshot, targets: &HashSet<OsString>) -> Option<Saved> {
+    let mut paths = data.rows.iter().filter_map(|entry| {
+        entry
+            .path
+            .file_name()
+            .filter(|&name| targets.contains(name))
+            .map(|_| entry.path.clone())
+    });
+    let first = paths.next()?;
+    Some(Saved {
+        path: data.dir.clone(),
+        selection: Selection::only(std::iter::once(first.clone()).chain(paths)),
+        current: Some(first.clone()),
+        anchor: Some(first),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing::{self, Raw};
+    use std::{path::PathBuf, time::UNIX_EPOCH};
+
+    #[test]
+    fn paste_selects_only_confirmed_visible_destinations() {
+        let _ole = crate::shell::Apartment::new().unwrap();
+        let dir = PathBuf::from(r"C:\paste");
+        let rows = ["completed.txt", "external.txt", "failed.txt", "merged"]
+            .into_iter()
+            .map(|name| {
+                listing::entry(
+                    &dir,
+                    Raw {
+                        name: name.into(),
+                        size: 0,
+                        modified: UNIX_EPOCH,
+                        attributes: 0,
+                        directory: name == "merged",
+                    },
+                )
+            })
+            .collect();
+        let data = Snapshot::new(dir, rows, None);
+        let selected = |names: &[&str]| {
+            let targets = names.iter().map(OsString::from).collect();
+            pasted_selection(&data, &targets).map(|saved| {
+                data.rows
+                    .iter()
+                    .filter(|row| saved.selection.contains(&row.path))
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            selected(&["completed.txt", "merged"]),
+            Some(vec!["completed.txt", "merged"])
+        );
+        assert_eq!(selected(&["completed.txt"]), Some(vec!["completed.txt"]));
+        assert_eq!(selected(&[]), None);
+        assert_eq!(selected(&["filtered-out.txt"]), None);
     }
 }

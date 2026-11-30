@@ -36,6 +36,7 @@ use slint::{ComponentHandle, Model, ModelNotify, ModelRc};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Condvar, Mutex, mpsc},
@@ -62,8 +63,8 @@ enum Mode {
     /// Refresh and move the cursor to exactly the created or renamed item.
     Made(Arc<PathBuf>),
     Sort,
-    /// Refresh after paste: select the pasted items (and anything new), like Explorer.
-    Pasted(Positions, Arc<Vec<PathBuf>>),
+    /// Refresh after paste and select destinations confirmed by the Shell.
+    Pasted(Arc<HashSet<OsString>>),
     /// Back from search results to the folder as it was.
     Return(Saved),
 }
@@ -107,8 +108,7 @@ enum Reply {
     Pasted(
         usize,
         PathBuf,
-        Positions,
-        Vec<PathBuf>,
+        HashSet<OsString>,
         Result<PasteOutcome, String>,
     ),
     Ask(usize, paste::Question, AnswerTx),
@@ -1264,7 +1264,7 @@ impl Controller {
                 }
             }
             Reply::Ask(p, question, reply) => self.ask(p, question, reply),
-            Reply::Pasted(p, dir, before, targets, result) => {
+            Reply::Pasted(p, dir, targets, result) => {
                 self.operations -= 1;
                 let moved = result.as_ref().is_ok_and(|o| o.moved);
                 match result {
@@ -1296,7 +1296,12 @@ impl Controller {
                     && self.panes[p].pending.is_none()
                     && self.panes[p].found.is_none()
                 {
-                    self.navigate(p, dir, Mode::Pasted(before, Arc::new(targets)));
+                    let mode = if targets.is_empty() {
+                        Mode::Refresh
+                    } else {
+                        Mode::Pasted(Arc::new(targets))
+                    };
+                    self.navigate(p, dir, mode);
                 }
                 // The moved items' source folder.
                 if moved {
@@ -2105,10 +2110,9 @@ impl Controller {
             return;
         }
         let dir = dir.unwrap_or_else(|| data.dir.clone());
-        let before = data.positions.clone();
         self.operations += 1;
         self.message(format!("貼り付け中 → {}", shown(&dir)));
-        std::thread::spawn(move || paste_job(p, dir, before));
+        std::thread::spawn(move || paste_job(p, dir));
     }
     fn ask(&mut self, p: usize, question: paste::Question, reply: AnswerTx) {
         self.asking.push_back((p, question, reply));
@@ -2666,34 +2670,30 @@ struct PasteOutcome {
 }
 type AnswerTx = mpsc::SyncSender<(paste::Answer, bool)>;
 /// Paste worker: read the clipboard, plan (asking the UI about each conflict), then run.
-fn paste_job(p: usize, dir: PathBuf, before: Positions) {
+fn paste_job(p: usize, dir: PathBuf) {
+    let destinations = shell::PasteDestinations::new(&dir);
     let ole = shell::Apartment::new();
     let result = ole
         .as_ref()
         .map_err(Clone::clone)
-        .and_then(|_| run_paste(p, &dir));
-    let (targets, result) = match result {
-        Ok((targets, outcome)) => (targets, Ok(outcome)),
-        Err(e) => (Vec::new(), Err(e)),
-    };
-    post(Reply::Pasted(p, dir, before, targets, result));
+        .and_then(|_| run_paste(p, &dir, &destinations));
+    post(Reply::Pasted(p, dir, destinations.take(), result));
 }
-fn run_paste(p: usize, dir: &Path) -> Result<(Vec<PathBuf>, PasteOutcome), String> {
+fn run_paste(
+    p: usize,
+    dir: &Path,
+    destinations: &shell::PasteDestinations,
+) -> Result<PasteOutcome, String> {
     let clip = shell::read_clip()?;
     let moved = clip.moved;
-    let done = |aborted| {
-        (
-            Vec::new(),
-            PasteOutcome {
-                moved,
-                aborted,
-                ..Default::default()
-            },
-        )
+    let done = |aborted| PasteOutcome {
+        moved,
+        aborted,
+        ..Default::default()
     };
     if clip.paths.is_none() {
         // Shell items without paths: the Windows copy engine resolves conflicts itself.
-        return shell::paste_shell_items(dir, &clip).map(done);
+        return shell::paste_shell_items(dir, &clip, destinations).map(done);
     }
     let paths = clip.paths.unwrap();
     let mut ids = pathid::Idents::default();
@@ -2706,7 +2706,7 @@ fn run_paste(p: usize, dir: &Path) -> Result<(Vec<PathBuf>, PasteOutcome), Strin
         if moved {
             return Err("切り取った項目は既にこのフォルダにあります".into());
         }
-        return shell::duplicate(&paths, dir).map(done);
+        return shell::duplicate(&paths, dir, destinations).map(done);
     }
     // Blocks this worker until the user answers; a closed window counts as Cancel.
     let mut ask = |question: paste::Question| {
@@ -2722,21 +2722,21 @@ fn run_paste(p: usize, dir: &Path) -> Result<(Vec<PathBuf>, PasteOutcome), Strin
             cancelled: true,
             ..Default::default()
         };
-        return Ok((Vec::new(), cancelled));
+        return Ok(cancelled);
     };
     // `transfer` verifies the plan against the disk right before it changes anything.
     let shell::Transferred {
         aborted,
         missed,
         kept,
-    } = shell::transfer(&plan)?;
+    } = shell::transfer(&plan, Some(destinations))?;
     if moved && !aborted {
         plan.remove_emptied();
         if !plan.skipped && !missed {
             shell::finish_cut(&paths);
         }
     }
-    let outcome = PasteOutcome {
+    Ok(PasteOutcome {
         moved,
         aborted,
         missed,
@@ -2744,8 +2744,7 @@ fn run_paste(p: usize, dir: &Path) -> Result<(Vec<PathBuf>, PasteOutcome), Strin
         cancelled: false,
         inside: plan.inside,
         kept,
-    };
-    Ok((plan.targets, outcome))
+    })
 }
 
 /// The development sandbox folder, if running from the crate.

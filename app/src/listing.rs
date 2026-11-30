@@ -4,7 +4,7 @@ use std::os::windows::fs::MetadataExt;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
@@ -57,46 +57,60 @@ pub struct Raw {
 }
 /// The entries of `dir` without type names or icons (cheap enough to keep a whole tree).
 pub fn scan(dir: &Path, show_hidden: bool) -> Result<Vec<Raw>, String> {
-    scan_dir(dir, show_hidden, false)
+    scan_partial(dir, show_hidden).map(|result| result.rows)
 }
 
 pub fn scan_strict(dir: &Path, show_hidden: bool) -> Result<Vec<Raw>, String> {
-    scan_dir(dir, show_hidden, true)
+    scan_dir(dir, show_hidden, true).map(|result| result.rows)
 }
 
-fn scan_dir(dir: &Path, show_hidden: bool, strict: bool) -> Result<Vec<Raw>, String> {
-    scan_entries(
-        fs::read_dir(dir).map_err(|e| e.to_string())?,
-        show_hidden,
-        strict,
-    )
+pub struct Scan {
+    pub rows: Vec<Raw>,
+    pub incomplete: bool,
+}
+
+pub fn scan_partial(dir: &Path, show_hidden: bool) -> Result<Scan, String> {
+    scan_dir(dir, show_hidden, false)
+}
+
+fn scan_dir(dir: &Path, show_hidden: bool, strict: bool) -> Result<Scan, String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .map(|entry| entry.map(|entry| (entry.file_name(), entry.metadata())));
+    scan_entries(entries, show_hidden, strict)
 }
 fn scan_entries(
-    entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+    entries: impl Iterator<Item = io::Result<(OsString, io::Result<fs::Metadata>)>>,
     show_hidden: bool,
     strict: bool,
-) -> Result<Vec<Raw>, String> {
-    let mut rows = Vec::new();
+) -> Result<Scan, String> {
+    let mut scan = Scan {
+        rows: Vec::new(),
+        incomplete: false,
+    };
     for entry in entries {
-        // An entry can vanish between enumeration and stat; skip it rather than fail the folder.
-        let entry = entry.map_err(|e| e.to_string())?;
-        let meta = match entry.metadata() {
+        let (name, meta) = entry.map_err(|e| e.to_string())?;
+        let meta = match meta {
             Ok(meta) => meta,
             Err(e) if strict => return Err(e.to_string()),
-            Err(_) => continue,
+            Err(e) => {
+                // A vanished entry is no longer a search candidate.
+                scan.incomplete |= e.kind() != io::ErrorKind::NotFound;
+                continue;
+            }
         };
         if !show_hidden && meta.file_attributes() & 0x2 != 0 {
             continue;
         }
-        rows.push(Raw {
-            name: entry.file_name(),
+        scan.rows.push(Raw {
+            name,
             size: meta.len(),
             modified: meta.modified().unwrap_or(std::time::UNIX_EPOCH),
             attributes: meta.file_attributes(),
             directory: meta.is_dir(),
         });
     }
-    Ok(rows)
+    Ok(scan)
 }
 fn entries(dir: &Path, show_hidden: bool) -> Result<Vec<Entry>, String> {
     Ok(scan(dir, show_hidden)?
@@ -619,6 +633,29 @@ mod tests {
         assert_eq!(calls, 1);
     }
     use super::*;
+
+    #[test]
+    fn partial_scan_keeps_rows_and_reports_metadata_failures() {
+        let entry = || {
+            Ok((
+                OsString::from("visible"),
+                fs::metadata(std::env::current_dir().unwrap()),
+            ))
+        };
+        for (kind, incomplete) in [
+            (io::ErrorKind::PermissionDenied, true),
+            (io::ErrorKind::Other, true),
+            (io::ErrorKind::NotFound, false),
+        ] {
+            let unavailable = || Ok((OsString::from("unavailable"), Err(kind.into())));
+            let scan = scan_entries([unavailable(), entry()].into_iter(), true, false).unwrap();
+            assert_eq!(scan.incomplete, incomplete);
+            assert_eq!(scan.rows.len(), 1);
+            assert_eq!(scan.rows[0].name, "visible");
+            assert!(scan_entries([unavailable(), entry()].into_iter(), true, true).is_err());
+        }
+    }
+
     fn rows() -> Vec<Entry> {
         (0..8)
             .map(|i| Entry {

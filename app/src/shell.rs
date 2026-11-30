@@ -9,7 +9,7 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -717,23 +717,71 @@ struct DeleteProgress {
 /// its own confirmation first, so the first call means the user said yes.
 /// Thread safe, though the copy engine calls it on the thread running the operation:
 /// `implement` does not require it, so nothing would catch a call from another thread.
+#[derive(Clone)]
+pub struct PasteDestinations {
+    root: Arc<PathBuf>,
+    names: Arc<Mutex<HashSet<OsString>>>,
+}
+
+impl PasteDestinations {
+    pub fn new(dir: &Path) -> Self {
+        Self {
+            root: Arc::new(shell_path(dir)),
+            names: Arc::default(),
+        }
+    }
+
+    pub fn take(&self) -> HashSet<OsString> {
+        std::mem::take(&mut *self.names.lock().unwrap())
+    }
+
+    fn record(&self, item: Item) {
+        let Some(item) = item.as_ref() else { return };
+        let Ok(path) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
+            return;
+        };
+        let destination = unsafe { OsString::from_wide(path.as_wide()) };
+        unsafe { CoTaskMemFree(Some(path.0.cast())) };
+        let destination = shell_path(Path::new(&destination));
+        let Ok(relative) = destination.strip_prefix(self.root.as_path()) else {
+            return;
+        };
+        // A confirmed transfer into a merged folder selects that folder in the pane.
+        if let Some(std::path::Component::Normal(name)) = relative.components().next() {
+            self.names.lock().unwrap().insert(name.to_os_string());
+        }
+    }
+}
+
 #[windows::core::implement(IFileOperationProgressSink)]
-struct Missed(Arc<AtomicBool>, Option<DeleteProgress>);
-impl Missed {
+#[derive(Default)]
+struct OperationProgress {
+    missed: Arc<AtomicBool>,
+    deleting: Option<DeleteProgress>,
+    destinations: Option<PasteDestinations>,
+}
+impl OperationProgress {
+    fn transferred(&self, hr: HRESULT, item: Item, completed: bool) -> windows::core::Result<()> {
+        if completed && let Some(destinations) = &self.destinations {
+            destinations.record(item);
+        }
+        self.note(hr)
+    }
+
     fn note(&self, hr: HRESULT) -> windows::core::Result<()> {
         if hr.is_err() || hr == COPYENGINE_S_USER_IGNORED {
-            self.0.store(true, Ordering::Relaxed);
+            self.missed.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
 }
 type Item<'a> = windows::core::Ref<'a, IShellItem>;
-impl IFileOperationProgressSink_Impl for Missed_Impl {
+impl IFileOperationProgressSink_Impl for OperationProgress_Impl {
     fn StartOperations(&self) -> windows::core::Result<()> {
         Ok(())
     }
     fn FinishOperations(&self, hr: HRESULT) -> windows::core::Result<()> {
-        if let Some(deleting) = &self.1 {
+        if let Some(deleting) = &self.deleting {
             deleting.watch.stop();
             crate::recovery::record(format!(
                 "delete: Shell finished; thread={:?} HRESULT=0x{:08X}",
@@ -766,9 +814,14 @@ impl IFileOperationProgressSink_Impl for Missed_Impl {
         _: Item,
         _: &PCWSTR,
         hr: HRESULT,
-        _: Item,
+        created: Item,
     ) -> windows::core::Result<()> {
-        self.note(hr)
+        // Same-volume moves can complete without traversing the item's children.
+        self.transferred(
+            hr,
+            created,
+            matches!(hr, S_OK | COPYENGINE_S_DONT_PROCESS_CHILDREN),
+        )
     }
     fn PreCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> windows::core::Result<()> {
         Ok(())
@@ -780,12 +833,12 @@ impl IFileOperationProgressSink_Impl for Missed_Impl {
         _: Item,
         _: &PCWSTR,
         hr: HRESULT,
-        _: Item,
+        created: Item,
     ) -> windows::core::Result<()> {
-        self.note(hr)
+        self.transferred(hr, created, hr == S_OK)
     }
     fn PreDeleteItem(&self, _: u32, item: Item) -> windows::core::Result<()> {
-        if let Some(deleting) = &self.1 {
+        if let Some(deleting) = &self.deleting {
             (deleting.confirmed)();
             if let Some(item) = item.as_ref() {
                 let path = diagnostic_item_path(item);
@@ -806,7 +859,7 @@ impl IFileOperationProgressSink_Impl for Missed_Impl {
         hr: HRESULT,
         _: Item,
     ) -> windows::core::Result<()> {
-        if let Some(deleting) = &self.1 {
+        if let Some(deleting) = &self.deleting {
             let path = item
                 .as_ref()
                 .map(diagnostic_item_path)
@@ -883,7 +936,10 @@ pub struct Transferred {
 /// Items being replaced are renamed aside first, and deleted (without the Recycle Bin, the
 /// user's choice) only once the paste succeeded; otherwise they get their names back.
 /// Call on a thread that owns an [`Apartment`].
-pub fn transfer(plan: &crate::paste::Plan) -> Result<Transferred, String> {
+pub fn transfer(
+    plan: &crate::paste::Plan,
+    destinations: Option<&PasteDestinations>,
+) -> Result<Transferred, String> {
     // The last check before anything is renamed or overwritten.
     let inside = plan.verify()?;
     let direct = beyond_shell(plan, &inside)?;
@@ -897,7 +953,7 @@ pub fn transfer(plan: &crate::paste::Plan) -> Result<Transferred, String> {
             inside.map_or_else(|| op.source.clone(), |(i, rest)| aside[i].1.join(rest))
         })
         .collect();
-    match paste_ops(plan, &sources, &direct) {
+    match paste_ops(plan, &sources, &direct, destinations) {
         Ok((false, false)) => Ok(Transferred {
             kept: delete_aside(&aside),
             ..Default::default()
@@ -1118,9 +1174,14 @@ fn paste_ops(
     plan: &crate::paste::Plan,
     sources: &[PathBuf],
     direct: &[bool],
+    destinations: Option<&PasteDestinations>,
 ) -> Result<(bool, bool), String> {
     let steps = || plan.ops.iter().zip(sources).zip(direct);
-    let (aborted, missed) = shell_ops(plan, steps().filter(|(_, d)| !**d).map(|(s, _)| s))?;
+    let (aborted, missed) = shell_ops(
+        plan,
+        steps().filter(|(_, d)| !**d).map(|(s, _)| s),
+        destinations,
+    )?;
     if !aborted {
         for ((step, source), _) in steps().filter(|(_, d)| **d) {
             let flags = if step.overwrites.is_some() {
@@ -1137,6 +1198,7 @@ fn paste_ops(
 fn shell_ops<'a>(
     plan: &crate::paste::Plan,
     steps: impl Iterator<Item = (&'a crate::paste::Op, &'a PathBuf)>,
+    destinations: Option<&PasteDestinations>,
 ) -> Result<(bool, bool), String> {
     let mut steps = steps.peekable();
     if steps.peek().is_none() {
@@ -1146,7 +1208,12 @@ fn shell_ops<'a>(
         FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOCONFIRMMKDIR.0,
     ))?;
     let missed = Arc::new(AtomicBool::new(false));
-    let sink: IFileOperationProgressSink = Missed(missed.clone(), None).into();
+    let sink: IFileOperationProgressSink = OperationProgress {
+        missed: missed.clone(),
+        destinations: destinations.cloned(),
+        ..Default::default()
+    }
+    .into();
     let mut folders = std::collections::HashMap::new();
     // SAFETY: the caller owns an STA Apartment. COM interfaces stay on this thread;
     // CopyItem/MoveItem capture their arguments when queued, so each UTF-16 name only
@@ -1175,7 +1242,11 @@ fn shell_ops<'a>(
     Ok((aborted, missed.load(Ordering::Relaxed)))
 }
 /// Ctrl+V into the items' own folder: Explorer-style "name - コピー" duplicates, no prompt.
-pub fn duplicate(paths: &[PathBuf], destination: &Path) -> Result<bool, String> {
+pub fn duplicate(
+    paths: &[PathBuf],
+    destination: &Path,
+    destinations: &PasteDestinations,
+) -> Result<bool, String> {
     // The Shell picks the localized collision suffix and may add a number.
     const COLLISION_ROOM: usize = 16;
     os_path(destination)?;
@@ -1196,7 +1267,10 @@ pub fn duplicate(paths: &[PathBuf], destination: &Path) -> Result<bool, String> 
         FOF_ALLOWUNDO.0 | FOF_RENAMEONCOLLISION.0,
     ))?;
     let target = item(destination)?;
+    let sink = paste_sink(destinations);
     unsafe {
+        // The transfer can proceed even if the Shell cannot provide selection results.
+        let _ = op.Advise(&sink);
         for path in paths {
             op.CopyItem(&item(path)?, &target, PCWSTR::null(), None)
                 .map_err(|e| e.to_string())?;
@@ -1223,7 +1297,11 @@ pub fn finish_cut(sources: &[PathBuf]) {
 /// Fallback for clipboard items without file system paths (e.g. some virtual folders):
 /// hands the data object to the copy engine, which then shows its own Windows dialogs.
 /// Call on a thread that owns an [`Apartment`].
-pub fn paste_shell_items(destination: &Path, clip: &Clip) -> Result<bool, String> {
+pub fn paste_shell_items(
+    destination: &Path,
+    clip: &Clip,
+    destinations: &PasteDestinations,
+) -> Result<bool, String> {
     let data = clip
         .data
         .as_ref()
@@ -1231,6 +1309,8 @@ pub fn paste_shell_items(destination: &Path, clip: &Clip) -> Result<bool, String
     unsafe {
         let op = operation(FOF_ALLOWUNDO)?;
         let target = item(destination)?;
+        let sink = paste_sink(destinations);
+        let _ = op.Advise(&sink);
         // Retain the data object acquired with the effect, rather than rereading
         // a different clipboard here with a stale COPY/MOVE decision.
         let items: windows::core::IUnknown = data.cast().map_err(|e| e.to_string())?;
@@ -1242,6 +1322,14 @@ pub fn paste_shell_items(destination: &Path, clip: &Clip) -> Result<bool, String
         .map_err(|e| e.to_string())?;
         finish(&op)
     }
+}
+
+fn paste_sink(destinations: &PasteDestinations) -> IFileOperationProgressSink {
+    OperationProgress {
+        destinations: Some(destinations.clone()),
+        ..Default::default()
+    }
+    .into()
 }
 
 /// F2 rename through the Shell (undoable from Explorer like any Shell rename).
@@ -1319,8 +1407,11 @@ fn delete_inner(
         selected: paths.iter().map(|path| shell_path(path)).collect(),
         watch: delete_diagnostics::Watch::start(),
     };
-    let sink: IFileOperationProgressSink =
-        Missed(Arc::new(AtomicBool::new(false)), Some(progress)).into();
+    let sink: IFileOperationProgressSink = OperationProgress {
+        deleting: Some(progress),
+        ..Default::default()
+    }
+    .into();
     unsafe {
         op.Advise(&sink).map_err(|e| e.to_string())?;
         for path in paths {
@@ -2117,7 +2208,7 @@ mod tests {
             remove_ids: vec![crate::pathid::ident(&dotted)],
             ..Default::default()
         };
-        assert!(transfer(&plan).unwrap_err().contains("victim."));
+        assert!(transfer(&plan, None).unwrap_err().contains("victim."));
         let copy = crate::paste::Plan {
             ops: vec![crate::paste::Op {
                 source: dotted.clone(),
@@ -2128,7 +2219,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(transfer(&copy).is_err());
+        assert!(transfer(&copy, None).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
         assert_eq!(std::fs::read_to_string(&dotted).unwrap(), "junk");
         let _ = std::fs::remove_file(&dotted);
@@ -2264,7 +2355,7 @@ mod tests {
                 assert_eq!(plan.remove.len(), 1);
                 std::fs::write(&target, b"another application's data").unwrap();
                 let before = snapshot(&root);
-                assert!(transfer(&plan).unwrap_err().contains("変わった"));
+                assert!(transfer(&plan, None).unwrap_err().contains("変わった"));
                 assert_eq!(snapshot(&root), before);
                 std::fs::remove_dir_all(root).unwrap();
             }
@@ -2299,8 +2390,10 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        let done = transfer(&plan).unwrap();
+        let destinations = PasteDestinations::new(&root.join("dst"));
+        let done = transfer(&plan, Some(&destinations)).unwrap();
         assert!(!done.aborted && !done.missed && done.kept.is_empty());
+        assert_eq!(destinations.take(), HashSet::from(["A".into()]));
         plan.remove_emptied();
         let mut expected = before;
         let moved = expected.remove(Path::new(r"src\A\fresh.txt")).unwrap();
@@ -2327,7 +2420,7 @@ mod tests {
         let _ole = Apartment::new().unwrap();
         let plan = replace_plan(&root);
         assert_eq!(plan.remove, [root.join(r"dst\Folder")]);
-        let done = transfer(&plan).unwrap();
+        let done = transfer(&plan, None).unwrap();
         assert!(!done.aborted && done.kept.is_empty());
         assert_eq!(names(&root.join("dst")), ["Folder"]);
         assert_eq!(names(&root.join(r"dst\Folder")), ["new.txt"]);
@@ -2342,7 +2435,7 @@ mod tests {
             fresh: false,
             overwrites: None,
         });
-        assert!(transfer(&failing).is_err());
+        assert!(transfer(&failing, None).is_err());
         assert_eq!(names(&root.join("dst")), ["Folder"]);
         assert_eq!(
             std::fs::read_to_string(root.join(r"dst\Folder\new.txt")).unwrap(),
@@ -2379,11 +2472,11 @@ mod tests {
             fresh: false,
             overwrites: None,
         });
-        assert!(transfer(&failing).is_err());
+        assert!(transfer(&failing, None).is_err());
         assert_eq!(names(&root.join("c")), ["Folder"]);
         assert_eq!(names(&root.join(r"c\Folder")), ["Folder", "outer.txt"]);
         for (dir, moved) in [("c", false), ("m", true)] {
-            let done = transfer(&nested_plan(dir, moved)).unwrap();
+            let done = transfer(&nested_plan(dir, moved), None).unwrap();
             assert!(!done.aborted && done.kept.is_empty(), "{dir}");
             assert_eq!(names(&root.join(dir)), ["Folder"], "{dir}");
             assert_eq!(
@@ -2435,7 +2528,7 @@ mod tests {
                 .open(root.join(r"dst\B\old-b.txt"))
                 .unwrap()
         };
-        let error = transfer(&first).unwrap_err();
+        let error = transfer(&first, None).unwrap_err();
         drop(held);
         assert!(
             error.contains("退避できません") && !error.contains("残っています"),
@@ -2447,7 +2540,11 @@ mod tests {
         std::fs::remove_dir_all(root.join(r"dst\B")).unwrap();
         std::fs::create_dir(root.join(r"dst\B")).unwrap();
         std::fs::write(root.join(r"dst\B\old-b.txt"), "someone else's").unwrap();
-        assert!(transfer(&second).unwrap_err().contains("確認後に変わった"));
+        assert!(
+            transfer(&second, None)
+                .unwrap_err()
+                .contains("確認後に変わった")
+        );
         unchanged();
         assert_eq!(
             std::fs::read_to_string(root.join(r"dst\B\old-b.txt")).unwrap(),
@@ -2471,7 +2568,11 @@ mod tests {
                 .unwrap()
         };
         let missed = Arc::new(AtomicBool::new(false));
-        let sink: IFileOperationProgressSink = Missed(missed.clone(), None).into();
+        let sink: IFileOperationProgressSink = OperationProgress {
+            missed: missed.clone(),
+            ..Default::default()
+        }
+        .into();
         let op = operation(FILEOPERATION_FLAGS(
             FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0,
         ))
@@ -2490,6 +2591,82 @@ mod tests {
         drop(held);
         assert!(missed.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn paste_destinations_keep_only_completed_shell_items() {
+        let root = tree(
+            "paste-destinations",
+            &[r"src\free.txt", r"src\locked.txt", r"dst\existing.txt"],
+        );
+        let _ole = Apartment::new().unwrap();
+        let dir = root.join("dst");
+        let destinations = PasteDestinations::new(&dir);
+        let missing = Arc::new(AtomicBool::new(false));
+        let sink: IFileOperationProgressSink = OperationProgress {
+            missed: missing.clone(),
+            destinations: Some(destinations.clone()),
+            ..Default::default()
+        }
+        .into();
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(root.join(r"src\locked.txt"))
+                .unwrap()
+        };
+        let op = operation(FILEOPERATION_FLAGS(
+            FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0,
+        ))
+        .unwrap();
+        let target = item(&dir).unwrap();
+        unsafe {
+            op.Advise(&sink).unwrap();
+            for name in [r"src\free.txt", r"src\locked.txt"] {
+                op.CopyItem(
+                    &item(&root.join(name)).unwrap(),
+                    &target,
+                    PCWSTR::null(),
+                    None,
+                )
+                .unwrap();
+            }
+            std::fs::write(dir.join("external.txt"), "created outside the transfer").unwrap();
+            let _ = op.PerformOperations();
+        }
+        drop(held);
+        assert!(missing.load(Ordering::Relaxed));
+        assert_eq!(destinations.take(), HashSet::from(["free.txt".into()]));
+
+        let existing = item(&dir.join("existing.txt")).unwrap();
+        unsafe {
+            for status in [E_ABORT, COPYENGINE_S_USER_IGNORED] {
+                sink.PostCopyItem(0, None, &target, PCWSTR::null(), status, &existing)
+                    .unwrap();
+            }
+            sink.PostCopyItem(0, None, &target, PCWSTR::null(), S_OK, None)
+                .unwrap();
+        }
+        assert!(destinations.take().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_reports_the_name_chosen_by_the_shell() {
+        let root = tree("duplicate-destination", &["original.txt"]);
+        let _ole = Apartment::new().unwrap();
+        let destinations = PasteDestinations::new(&root);
+        assert!(!duplicate(&[root.join("original.txt")], &root, &destinations).unwrap());
+        let copied: HashSet<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != "original.txt")
+            .collect();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(destinations.take(), copied);
+        std::fs::remove_dir_all(root).unwrap();
     }
     /// Past MAX_PATH the copy engine fails partway: a move within the volume is one rename
     /// here, anything else is refused before a single item moves.
@@ -2523,18 +2700,22 @@ mod tests {
                 .unwrap_err()
                 .contains("中止")
         );
-        assert!(transfer(&copy).is_err());
+        assert!(transfer(&copy, None).is_err());
         assert!(names(&root.join("dst")).is_empty());
         let source = root.join("src");
         assert!(
-            duplicate(&[source.join("short.txt"), source.join("Deep")], &source)
-                .unwrap_err()
-                .contains("複製を中止")
+            duplicate(
+                &[source.join("short.txt"), source.join("Deep")],
+                &source,
+                &PasteDestinations::new(&source)
+            )
+            .unwrap_err()
+            .contains("複製を中止")
         );
         assert_eq!(names(&source), ["Deep", "short.txt"]);
         let moved = plan(true);
         assert_eq!(beyond_shell(&moved, &[None, None]).unwrap(), [true, false]);
-        let done = transfer(&moved).unwrap();
+        let done = transfer(&moved, None).unwrap();
         assert!(!done.aborted && !done.missed);
         assert_eq!(names(&root.join("src")), Vec::<String>::new());
         assert_eq!(names(&root.join("dst")), ["Deep", "short.txt"]);

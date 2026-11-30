@@ -499,7 +499,7 @@ impl Controller {
                 };
                 if completion.unreadable > 0 {
                     self.fail(format!(
-                        "{message}（{}フォルダを取得できないため結果は不完全です）",
+                        "{message}（{}フォルダで確認できない項目があり、結果は不完全です）",
                         completion.unreadable
                     ));
                 } else {
