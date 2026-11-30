@@ -624,7 +624,9 @@ impl Controller {
     fn set_layout(&mut self, count: usize, columns: bool) {
         self.config.panes = count.clamp(2, 4);
         self.config.three_columns = columns;
-        self.save_config();
+        if let Err(e) = self.save_config() {
+            self.fail(format!("設定を保存できません: {e}"));
+        }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_pane_count(self.config.panes as i32);
             ui.set_three_columns(columns);
@@ -657,7 +659,9 @@ impl Controller {
         if let Some(shown) = self.config.columns.get_mut(column) {
             *shown = !*shown;
         }
-        self.save_config();
+        if let Err(e) = self.save_config() {
+            self.fail(format!("設定を保存できません: {e}"));
+        }
         self.sync_columns();
     }
     fn sync_columns(&self) {
@@ -1914,7 +1918,9 @@ impl Controller {
     /// Alt+Z: hidden files on or off for one pane (saved).
     fn toggle_hidden(&mut self, p: usize) {
         self.config.show_hidden[p] = !self.config.show_hidden[p];
-        self.save_config();
+        if let Err(e) = self.save_config() {
+            self.fail(format!("設定を保存できません: {e}"));
+        }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_active_hidden(self.config.show_hidden[self.active]);
         }

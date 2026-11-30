@@ -316,8 +316,10 @@ impl Controller {
             self.config.extension_colors = self.settings_ext.clone();
             (self.config.font_family, self.config.font_size) = self.settings_font.clone();
             self.apply_appearance();
-            self.save_config();
-            self.message("設定を保存しました");
+            match self.save_config() {
+                Ok(()) => self.message("設定を保存しました"),
+                Err(e) => self.fail(format!("設定を保存できません: {e}")),
+            }
         }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_settings_open(false);
@@ -333,7 +335,9 @@ impl Controller {
         self.config.split3_rows = [ui.get_row_a(), ui.get_row_b()];
         self.config.split4 = [ui.get_quad_x(), ui.get_quad_y()];
         self.config.agent_split = ui.get_agent_split().clamp(0.1, 0.85);
-        self.save_config();
+        if let Err(e) = self.save_config() {
+            self.fail(format!("設定を保存できません: {e}"));
+        }
     }
     pub(super) fn sync_bookmarks(&self) {
         if let Some(ui) = self.ui.upgrade() {
@@ -379,11 +383,10 @@ impl Controller {
             self.config.window = Some(placement);
         }
     }
-    pub(super) fn save_config(&mut self) {
-        if let Err(e) = self.config.save() {
-            self.fail(format!("設定を保存できません: {e}"));
-        }
+    pub(super) fn save_config(&mut self) -> Result<(), String> {
+        let result = self.config.save();
         self.sync_bookmarks();
+        result
     }
     pub(super) fn open_bookmark(&mut self, i: usize) {
         if let Some(b) = self.config.bookmarks.get(i) {
@@ -416,7 +419,9 @@ impl Controller {
         };
         self.message(format!("ブックマークに追加: {}", bookmark.name));
         self.config.bookmarks.push(bookmark);
-        self.save_config();
+        if let Err(e) = self.save_config() {
+            self.fail(format!("設定を保存できません: {e}"));
+        }
     }
     /// Opens the editor on a copy of every bookmark, with row `i` focused.
     pub(super) fn edit_bookmark(&mut self, i: usize) {
@@ -530,8 +535,10 @@ impl Controller {
                 });
             }
             self.config.bookmarks = bookmarks;
-            self.save_config();
-            self.message("ブックマークを保存しました");
+            match self.save_config() {
+                Ok(()) => self.message("ブックマークを保存しました"),
+                Err(e) => self.fail(format!("設定を保存できません: {e}")),
+            }
         }
         self.bookmark_draft.clear();
         if let Some(ui) = self.ui.upgrade() {

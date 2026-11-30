@@ -1033,6 +1033,18 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     };
                     expect(layered, "window opacity applied (80 %)")?;
                     s.pass("settings: start folder and window opacity saved and applied");
+                    let file = crate::config_file(Some(&root));
+                    let original = std::fs::read(&file).map_err(|e| e.to_string())?;
+                    std::fs::write(&file, b"invalid JSON").map_err(|e| e.to_string())?;
+                    ui.invoke_open_settings();
+                    ui.invoke_settings_done(true);
+                    std::fs::write(&file, original).map_err(|e| e.to_string())?;
+                    expect(
+                        ui.get_message_error() && ui.get_message().starts_with("設定を保存できません"),
+                        &format!("settings save failure remains visible: {}", ui.get_message()),
+                    )?;
+                    s.pass("failed settings save keeps the error visible");
+
                     // Both panes are on the test drive. Remember the left pane's
                     // folder and make sure Shift+letter in the right pane uses it.
                     let remembered = c.borrow().data(0).dir.clone();

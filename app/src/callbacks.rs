@@ -349,7 +349,9 @@ pub(super) fn register_input_and_close(ui: &App, controller: &Rc<RefCell<Control
                 c.close_props();
                 c.remember_window();
                 // The folders last shown on each drive change all the time; written once here.
-                c.save_config();
+                if let Err(e) = c.save_config() {
+                    c.fail(format!("設定を保存できません: {e}"));
+                }
             }
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
