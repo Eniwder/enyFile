@@ -134,8 +134,6 @@ enum Reply {
     MemoryRestored(Result<(), String>),
     /// The properties dialog `u64` (Alt+Enter): the item read, then its SHA-256.
     Props(u64, Result<props::Info, String>),
-    /// The item is slow to read: show the dialog without its details.
-    PropsShow(u64),
     Hash(u64, props::Hashing),
     Usage(u64, props::Measuring),
 }
@@ -513,6 +511,7 @@ struct Controller {
     /// Alt+Enter: the properties dialog, and how many have been opened (its id).
     props: Option<props::Props>,
     props_opened: u64,
+    props_workers: props::PropsWorkers,
 }
 /// "D:" for a path on drive D (with or without `\\?\`); None for network shares.
 fn drive_of(path: &Path) -> Option<String> {
@@ -1412,7 +1411,6 @@ impl Controller {
                 Err(e) => self.fail(format!("開けません: {e}")),
             },
             Reply::Props(id, info) => self.props_info(id, info),
-            Reply::PropsShow(id) => self.props_show(id),
             Reply::Hash(id, hashing) => self.props_hash(id, hashing),
             Reply::Usage(id, measuring) => self.props_usage(id, measuring),
         }
@@ -3085,6 +3083,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         demo: demo.is_some(),
         props: None,
         props_opened: 0,
+        props_workers: props::PropsWorkers::default(),
     }));
     CONTROLLER.with(|c| *c.borrow_mut() = Some(controller.clone()));
     callbacks::register_navigation_and_settings(&ui, &controller);
@@ -3298,6 +3297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Ok(mut controller) = c.try_borrow_mut() else { return };
                 let c = &mut *controller;
                 c.start_waiting_search_workers();
+                c.props_workers.start_waiting();
                 c.sync_clipboard_marks();
                 if activity.borrow_mut().retry_redraw(Instant::now()) {
                     if let Some(ui) = c.ui.upgrade() {

@@ -324,6 +324,9 @@ pub fn sha256(
     cancel: &AtomicBool,
     mut progress: impl FnMut(u64) -> bool,
 ) -> Result<Option<String>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
     // Shares read, write and delete (Rust's default): hashing never locks the file.
     let mut file = std::fs::OpenOptions::new()
@@ -458,6 +461,38 @@ fn heading(label: &str) -> PropRow {
     }
 }
 
+const MAX_PROPS_WORKERS: usize = 2;
+
+#[derive(Default)]
+pub(super) struct PropsWorkers {
+    running: Vec<std::thread::JoinHandle<()>>,
+    pending: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl PropsWorkers {
+    fn submit(&mut self, job: impl FnOnce() + Send + 'static) {
+        self.pending = Some(Box::new(job));
+        self.start_waiting();
+    }
+
+    pub(super) fn start_waiting(&mut self) {
+        if self.pending.is_none() {
+            return;
+        }
+        // Keep cancelled workers in the count until synchronous I/O returns.
+        self.running.retain(|worker| !worker.is_finished());
+        if self.running.len() < MAX_PROPS_WORKERS
+            && let Some(job) = self.pending.take()
+        {
+            self.running.push(std::thread::spawn(job));
+        }
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending = None;
+    }
+}
+
 impl Controller {
     /// Alt+Enter on one file or folder. Several items, a drive or "..": Windows' properties.
     pub(super) fn open_props(&mut self, p: usize) -> bool {
@@ -484,8 +519,14 @@ impl Controller {
             cancel: cancel.clone(),
         });
         let path = path.clone();
-        std::thread::spawn(move || {
+        self.props_workers.submit(move || {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let info = read(&path);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let directory = matches!(&info, Ok(info) if info.directory);
             let start = match &info {
                 Ok(info) if !info.directory && info.attributes & REMOTE == 0 => Some(info.size),
@@ -502,9 +543,10 @@ impl Controller {
         });
         // Shown once the item is read, at its full height (not growing as it fills in);
         // a slow drive gets it after a moment anyway.
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            post(Reply::PropsShow(id));
+        slint::Timer::single_shot(Duration::from_millis(200), move || {
+            if let Some(c) = CONTROLLER.with(|c| c.borrow().clone()) {
+                c.borrow().props_show(id);
+            }
         });
         if let Some(ui) = self.ui.upgrade() {
             let name = entry.path.file_name().map_or_else(
@@ -524,7 +566,7 @@ impl Controller {
         self.props_rows();
         true
     }
-    pub(super) fn props_show(&mut self, id: u64) {
+    fn props_show(&self, id: u64) {
         if self.props.as_ref().is_none_or(|p| p.id != id) {
             return;
         }
@@ -537,18 +579,19 @@ impl Controller {
     }
     /// Stop work during session shutdown without changing focus or window opacity.
     pub(super) fn stop_props(&mut self) {
+        self.props_workers.discard_pending();
         if let Some(props) = self.props.take() {
             props.cancel.store(true, Ordering::Relaxed);
         }
     }
     pub(super) fn close_props(&mut self) {
-        let Some(props) = self.props.take() else {
+        let Some(pane) = self.props.as_ref().map(|props| props.pane) else {
             return;
         };
-        props.cancel.store(true, Ordering::Relaxed);
+        self.stop_props();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_props_open(false);
-            ui.invoke_focus_pane(props.pane as i32);
+            ui.invoke_focus_pane(pane as i32);
         }
         self.apply_opacity();
     }
@@ -605,7 +648,8 @@ impl Controller {
                     .map_or(0, |i| i.size);
                 props.hash = HashState::Running(0, size);
                 let (id, path, cancel) = (props.id, props.path.clone(), props.cancel.clone());
-                std::thread::spawn(move || hash_job(id, &path, size, &cancel));
+                self.props_workers
+                    .submit(move || hash_job(id, &path, size, &cancel));
                 self.props_rows();
             }
             HashState::Done(hex) => {
@@ -825,6 +869,48 @@ fn usage_job(id: u64, path: &Path, cancel: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn props_workers_keep_busy_slots_and_start_only_the_latest_pending_job() {
+        let mut workers = PropsWorkers::default();
+        let (release_first, first) = std::sync::mpsc::channel::<()>();
+        let (_release_second, second) = std::sync::mpsc::channel::<()>();
+        workers.submit(move || {
+            let _ = first.recv();
+        });
+        workers.submit(move || {
+            let _ = second.recv();
+        });
+
+        let (started, jobs) = std::sync::mpsc::channel();
+        for id in 1..=3 {
+            let started = started.clone();
+            workers.submit(move || started.send(id).unwrap());
+        }
+        assert_eq!(workers.running.len(), MAX_PROPS_WORKERS);
+        assert!(workers.pending.is_some());
+        assert!(jobs.try_recv().is_err());
+
+        release_first.send(()).unwrap();
+        workers.running.remove(0).join().unwrap();
+        workers.start_waiting();
+        assert_eq!(jobs.recv_timeout(Duration::from_secs(5)).unwrap(), 3);
+        assert!(jobs.try_recv().is_err());
+        workers.running.pop().unwrap().join().unwrap();
+
+        let (release_third, third) = std::sync::mpsc::channel::<()>();
+        workers.submit(move || {
+            let _ = third.recv();
+        });
+        workers.submit(move || started.send(4).unwrap());
+        assert!(workers.pending.is_some());
+        workers.discard_pending();
+        release_third.send(()).unwrap();
+        workers.running.pop().unwrap().join().unwrap();
+        workers.start_waiting();
+        assert!(workers.pending.is_none());
+        assert!(jobs.try_recv().is_err());
+    }
     #[test]
     fn file_version() {
         let notepad =
@@ -888,7 +974,7 @@ mod tests {
             Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         );
         assert_eq!(
-            sha256(&file, &AtomicBool::new(true), |_| true).unwrap(),
+            sha256(&dir.join("missing"), &AtomicBool::new(true), |_| true).unwrap(),
             None
         );
         assert_eq!(sha256(&file, &never, |_| false).unwrap(), None);
