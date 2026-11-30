@@ -97,11 +97,9 @@ pub fn compare_children(
         }
         // A folder may have been replaced by a link after it was listed.
         let (a, b) = (attributes(&old), attributes(&new));
-        if a.is_err() || b.is_err() {
+        let ordinary = |attr| attr & reparse == 0;
+        if !a.is_ok_and(ordinary) || !b.is_ok_and(ordinary) {
             result.unreadable = true;
-        } else if a.is_ok_and(|attr| attr & reparse != 0) || b.is_ok_and(|attr| attr & reparse != 0)
-        {
-            continue;
         } else if let (Ok(a), Ok(b)) = (children(&old), children(&new)) {
             let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
             while let (Some((an, _)), Some((bn, _))) = (a.peek(), b.peek()) {
@@ -446,6 +444,33 @@ mod tests {
         let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.counts, [0, 0, 1, 0]);
         assert_eq!(aligned.diffs[0].kind, 3);
+
+        // The right root was listed as an ordinary folder, then replaced before the walk.
+        std::fs::remove_file(b.join("sub/FILE.TXT")).unwrap();
+        std::fs::remove_dir(b.join("sub")).unwrap();
+        std::fs::remove_dir(&b).unwrap();
+        let target = root.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("only-in-link-target.txt"), b"target").unwrap();
+        let junction = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&b)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        let result = compare_children(&a, &b, false, &stop).unwrap();
+        assert_eq!(
+            result,
+            FolderResult {
+                unreadable: true,
+                changed: false
+            }
+        );
+        let folders = folder_changes(&old, &new, false, &stop);
+        let (aligned, _) = align_with_folders(&old, &new, true, &folders);
+        assert_eq!(aligned.diffs.len(), 1);
+        assert!(aligned.diffs[0].unreadable);
 
         new[0].attributes |= FILE_ATTRIBUTE_REPARSE_POINT.0;
         assert!(folder_changes(&old, &new, false, &stop).is_empty());

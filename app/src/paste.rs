@@ -82,13 +82,17 @@ impl Op {
         })
     }
 }
+pub struct Replacement {
+    pub path: PathBuf,
+    pub id: crate::pathid::Ident,
+}
+
 #[derive(Default)]
 pub struct Plan {
     pub moved: bool,
     /// Existing items replaced (deleted, not recycled, after pasting), with the object each
     /// one was when the user chose to replace it.
-    pub remove: Vec<PathBuf>,
-    pub remove_ids: Vec<Option<crate::pathid::Ident>>,
+    pub replacements: Vec<Replacement>,
     /// Items left out because the destination is the item itself or lies inside it.
     pub inside: usize,
     pub ops: Vec<Op>,
@@ -280,8 +284,15 @@ impl Planner<'_> {
                 }
             }
             Answer::Replace if kind == Kind::Folder => {
-                self.plan.remove_ids.push(target_id);
-                self.plan.remove.push(target);
+                let id = target_id.ok_or_else(|| {
+                    format!(
+                        "置換するフォルダを識別できないため中止しました: {}",
+                        target.display()
+                    )
+                })?;
+                self.plan
+                    .replacements
+                    .push(Replacement { path: target, id });
                 self.push(source, dir, None, false);
             }
             // Overwrite/merge across a file/folder mismatch is not offered; treat as skip.
@@ -358,25 +369,17 @@ impl Plan {
         }
         // All up front: a refusal halfway through would leave items set aside.
         let paths = self
-            .remove
+            .replacements
             .iter()
+            .map(|replacement| &replacement.path)
             .chain(self.ops.iter().flat_map(|op| [&op.source, &op.dir]));
         for path in paths {
             crate::shell::os_path(path)?;
         }
         let mut ids = crate::pathid::Idents::default();
         // Replacing deletes the whole folder: without an ID a swap could not be told apart.
-        if self.remove_ids.len() != self.remove.len() {
-            return Err("置換するフォルダを識別できないため中止しました".into());
-        }
-        for (path, planned) in self.remove.iter().zip(&self.remove_ids) {
-            if planned.is_none() {
-                return Err(format!(
-                    "置換するフォルダを識別できないため中止しました: {}",
-                    path.display()
-                ));
-            }
-            if crate::pathid::ident(path) != *planned {
+        for Replacement { path, id } in &self.replacements {
+            if crate::pathid::ident(path) != Some(*id) {
                 return Err(format!(
                     "置換するフォルダが確認後に変わったため中止しました: {}",
                     path.display()
@@ -398,7 +401,7 @@ impl Plan {
                 ));
             }
             let mut enclosing = None;
-            for (i, path) in self.remove.iter().enumerate() {
+            for (i, Replacement { path, .. }) in self.replacements.iter().enumerate() {
                 if inside(&op.source, path, &mut ids)? && enclosing.is_none() {
                     enclosing = Some(i);
                 }
@@ -408,8 +411,9 @@ impl Plan {
                 continue;
             };
             // A source must still be reachable after its enclosing folder is set aside.
-            let below = (ids.same(&op.source, &self.remove[i]) == Some(false))
-                .then(|| below(&op.source, &self.remove[i]))
+            let path = &self.replacements[i].path;
+            let below = (ids.same(&op.source, path) == Some(false))
+                .then(|| below(&op.source, path))
                 .flatten();
             match below {
                 Some(rest) => displaced.push(Some((i, rest))),
@@ -513,7 +517,7 @@ mod tests {
             names(&plan),
             ["Folder/inner.txt", "Folder/sub", "dst/a (3).txt"]
         );
-        assert!(plan.remove.is_empty() && !plan.skipped && !plan.changed());
+        assert!(plan.replacements.is_empty() && !plan.skipped && !plan.changed());
     }
     #[test]
     fn apply_to_all_cancel_and_replace() {
@@ -594,7 +598,13 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(asked, 1);
-        assert_eq!(replaced.remove, [root.join(r"w\B"), root.join(r"w\Folder")]);
+        assert!(
+            replaced
+                .replacements
+                .iter()
+                .map(|item| &item.path)
+                .eq([&root.join(r"w\B"), &root.join(r"w\Folder")])
+        );
         assert_eq!(
             replaced.verify().unwrap(),
             [None, Some((1, PathBuf::from("Folder")))]
@@ -624,11 +634,13 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(moved.ops.is_empty() && moved.remove.is_empty());
+        assert!(moved.ops.is_empty() && moved.replacements.is_empty());
         // A hand-made plan that replaces the source with itself is refused before anything runs.
         let bad = Plan {
-            remove: vec![root.join(r"w\Folder\Folder")],
-            remove_ids: vec![crate::pathid::ident(&nested)],
+            replacements: vec![Replacement {
+                path: nested.clone(),
+                id: crate::pathid::ident(&nested).unwrap(),
+            }],
             ops: vec![Op {
                 source: nested,
                 dir: root.join("x"),
@@ -641,8 +653,7 @@ mod tests {
         assert!(bad.verify().unwrap_err().contains("貼り付け元を削除"));
         assert!(root.join(r"w\Folder\Folder\inner.txt").exists());
     }
-    /// A folder to replace is deleted outright, so it must be the one the user saw: one
-    /// swapped meanwhile, or one whose ID cannot be read, stops the paste.
+    /// A folder to replace must still have the ID captured before confirmation.
     #[test]
     fn replace_only_an_identified_folder() {
         let f = fixture("identified");
@@ -660,12 +671,7 @@ mod tests {
             .unwrap()
         };
         let ok = replace();
-        assert!(ok.remove_ids[0].is_some() && ok.verify().is_ok());
-        let mut unknown = replace();
-        unknown.remove_ids = vec![None];
-        assert!(unknown.verify().unwrap_err().contains("識別できない"));
-        unknown.remove_ids.clear();
-        assert!(unknown.verify().is_err());
+        assert!(ok.verify().is_ok());
         // Deleted and made again under the same name: another folder.
         let swapped = replace();
         std::fs::remove_dir_all(f.0.join("dst/Folder")).unwrap();

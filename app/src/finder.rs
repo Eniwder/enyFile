@@ -51,6 +51,25 @@ impl Finder {
         limit: usize,
         send: impl Fn(Event) -> bool + Send + 'static,
     ) -> Self {
+        Self::spawn(
+            root,
+            show_hidden,
+            follow,
+            limit,
+            send,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn spawn(
+        root: PathBuf,
+        show_hidden: bool,
+        follow: bool,
+        limit: usize,
+        send: impl Fn(Event) -> bool + Send + 'static,
+        #[cfg(test)] before_wait: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         let control = Arc::new((Mutex::new(None), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let walk = Walk {
@@ -68,6 +87,8 @@ impl Finder {
             overflow: false,
             unreadable: 0,
             query: None,
+            #[cfg(test)]
+            before_wait,
         };
         std::thread::spawn(move || walk.run());
         Self { control, stop }
@@ -85,8 +106,12 @@ impl Finder {
 }
 impl Drop for Finder {
     fn drop(&mut self) {
+        let (lock, cv) = &*self.control;
+        // Serialize the stop update with the worker's transition into Condvar::wait.
+        let waiting = lock.lock().unwrap();
         self.stop.store(true, Ordering::Relaxed);
-        self.control.1.notify_one();
+        drop(waiting);
+        cv.notify_one();
     }
 }
 
@@ -139,6 +164,8 @@ struct Walk {
     /// Folders that could not be read completely, reported on every query using this index.
     unreadable: usize,
     query: Option<Query>,
+    #[cfg(test)]
+    before_wait: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Walk {
     /// Link targets are compared in canonical form (`\\?\`, long names), so the root that
@@ -154,7 +181,9 @@ impl Walk {
             if self.stop.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some((id, pattern)) = self.control.0.lock().unwrap().take() {
+            // Release the lock before resetting the walk, which can access the disk.
+            let query = self.control.0.lock().unwrap().take();
+            if let Some((id, pattern)) = query {
                 self.query = Some(Query {
                     id,
                     pattern,
@@ -189,7 +218,12 @@ impl Walk {
                 let waiting = lock.lock().unwrap();
                 drop(
                     cv.wait_while(waiting, |q| {
-                        q.is_none() && !self.stop.load(Ordering::Relaxed)
+                        let idle = q.is_none() && !self.stop.load(Ordering::Relaxed);
+                        #[cfg(test)]
+                        if idle && let Some(before_wait) = self.before_wait.take() {
+                            before_wait();
+                        }
+                        idle
                     })
                     .unwrap(),
                 );
@@ -388,6 +422,46 @@ mod tests {
             rx,
         )
     }
+    #[test]
+    fn closing_during_wait_transition_stops_the_worker() {
+        let tree = Tree::new("close-during-wait");
+        let (waiting, at_wait) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let (closed, close_done) = mpsc::channel();
+        let (worker, worker_done) = mpsc::channel::<()>();
+        let finder = Finder::spawn(
+            tree.0.clone(),
+            false,
+            false,
+            INDEX_LIMIT,
+            move |_| {
+                let _ = &worker;
+                true
+            },
+            Some(Box::new(move || {
+                waiting.send(()).unwrap();
+                resumed.recv().unwrap();
+            })),
+        );
+        let timeout = Duration::from_secs(5);
+        at_wait.recv_timeout(timeout).unwrap();
+        let (closing, close_started) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            closing.send(()).unwrap();
+            drop(finder);
+            closed.send(()).unwrap();
+        });
+        close_started.recv_timeout(timeout).unwrap();
+        let early_close = close_done.recv_timeout(Duration::from_millis(100));
+        resume.send(()).unwrap();
+        assert_eq!(early_close, Err(mpsc::RecvTimeoutError::Timeout));
+        closer.join().unwrap();
+        assert_eq!(
+            worker_done.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
     #[test]
     fn unreadable_walk_is_reported_on_later_cached_queries_too() {
         let tree = Tree::new("unreadable");

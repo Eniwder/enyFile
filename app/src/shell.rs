@@ -943,7 +943,11 @@ pub fn transfer(
     // The last check before anything is renamed or overwritten.
     let inside = plan.verify()?;
     let direct = beyond_shell(plan, &inside)?;
-    let aside = set_aside(&plan.remove)?;
+    let aside = set_aside(
+        plan.replacements
+            .iter()
+            .map(|replacement| &replacement.path),
+    )?;
     // A source inside a replaced item (Folder\Folder replacing Folder) moved aside with it.
     let sources: Vec<PathBuf> = plan
         .ops
@@ -1095,7 +1099,9 @@ fn beyond_shell(
     Ok(direct)
 }
 /// `name~enyfile-old` (then `-2`, `-3`...): recognizable if a crash leaves it behind.
-fn set_aside(paths: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+fn set_aside<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut aside = Vec::new();
     for path in paths {
         let mut renamed = Err(String::new());
@@ -2204,8 +2210,10 @@ mod tests {
         let _ole = Apartment::new().unwrap();
         assert!(item(&dotted).is_err());
         let plan = crate::paste::Plan {
-            remove: vec![dotted.clone()],
-            remove_ids: vec![crate::pathid::ident(&dotted)],
+            replacements: vec![crate::paste::Replacement {
+                path: dotted.clone(),
+                id: crate::pathid::ident(&dotted).unwrap(),
+            }],
             ..Default::default()
         };
         assert!(transfer(&plan, None).unwrap_err().contains("victim."));
@@ -2352,7 +2360,7 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-                assert_eq!(plan.remove.len(), 1);
+                assert_eq!(plan.replacements.len(), 1);
                 std::fs::write(&target, b"another application's data").unwrap();
                 let before = snapshot(&root);
                 assert!(transfer(&plan, None).unwrap_err().contains("変わった"));
@@ -2419,7 +2427,8 @@ mod tests {
         let root = tree("replace", &[r"src\Folder\new.txt", r"dst\Folder\old.txt"]);
         let _ole = Apartment::new().unwrap();
         let plan = replace_plan(&root);
-        assert_eq!(plan.remove, [root.join(r"dst\Folder")]);
+        assert_eq!(plan.replacements.len(), 1);
+        assert_eq!(plan.replacements[0].path, root.join(r"dst\Folder"));
         let done = transfer(&plan, None).unwrap();
         assert!(!done.aborted && done.kept.is_empty());
         assert_eq!(names(&root.join("dst")), ["Folder"]);
@@ -2519,7 +2528,7 @@ mod tests {
         };
         // B cannot be set aside (a file inside held open): A, already aside, comes back.
         let first = plan();
-        assert_eq!(first.remove.len(), 2);
+        assert_eq!(first.replacements.len(), 2);
         let held = {
             use std::os::windows::fs::OpenOptionsExt;
             std::fs::File::options()
