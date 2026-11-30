@@ -27,7 +27,8 @@ pub(super) struct Agent {
     draft: String,
     /// The CLI's version (Err: not found), asked when the panel first opens.
     pub(super) version: Option<Result<String, String>>,
-    pub(super) version_asked: bool,
+    version_asked: bool,
+    version_generation: u64,
     /// Ticks the elapsed seconds in the panel header while a run goes on.
     pub(super) clock: slint::Timer,
     /// The memory file's changed text the dialog asks about.
@@ -53,9 +54,31 @@ impl Agent {
             draft: String::new(),
             version: None,
             version_asked: false,
+            version_generation: 0,
             clock: slint::Timer::default(),
             memory: None,
         }
+    }
+    pub(super) fn invalidate_version(&mut self) {
+        self.version_generation += 1;
+        self.version = None;
+        self.version_asked = false;
+    }
+
+    fn request_version(&mut self, enabled: bool) -> Option<u64> {
+        if !enabled || self.version_asked {
+            return None;
+        }
+        self.version_asked = true;
+        Some(self.version_generation)
+    }
+
+    fn accept_version(&mut self, generation: u64, version: Result<String, String>) -> bool {
+        if generation != self.version_generation || !self.version_asked {
+            return false;
+        }
+        self.version = Some(version);
+        true
     }
 }
 
@@ -150,13 +173,15 @@ impl Controller {
     /// Asks the CLI for its version once (again after the settings change its program).
     pub(super) fn agent_version(&mut self) {
         // Turned off: the CLI is never started, whatever the caller.
-        if !self.config.agent_enabled || self.agent.version.is_some() || self.agent.version_asked {
+        let Some(generation) = self.agent.request_version(self.config.agent_enabled) else {
             return;
-        }
-        self.agent.version_asked = true;
+        };
         let program = self.config.agent_path.clone();
         std::thread::spawn(move || {
-            post(Reply::AgentVersion(agent::version(program.as_deref())));
+            post(Reply::AgentVersion(
+                generation,
+                agent::version(program.as_deref()),
+            ));
         });
     }
     /// Esc or ✕: a run goes on, and the history line says so until it ends.
@@ -345,9 +370,14 @@ impl Controller {
         }
         self.clipboard_text(&lines.join("\r\n"), "エージェントの会話をコピーしました");
     }
-    pub(super) fn agent_version_received(&mut self, version: Result<String, String>) {
-        self.agent.version = Some(version);
-        self.sync_agent();
+    pub(super) fn agent_version_received(
+        &mut self,
+        generation: u64,
+        version: Result<String, String>,
+    ) {
+        if self.agent.accept_version(generation, version) {
+            self.sync_agent();
+        }
     }
     pub(super) fn agent_event(&mut self, id: u64, event: agent::Event) {
         // A run 新しい会話 left behind still has its memory change asked about.
@@ -477,5 +507,30 @@ impl Controller {
             }
         }
         self.apply_opacity();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_cli_generation_can_update_the_version() {
+        let mut agent = Agent::new();
+        let first_a = agent.request_version(true).unwrap();
+        agent.invalidate_version(); // A -> B
+        let b = agent.request_version(true).unwrap();
+        agent.invalidate_version(); // B -> A
+
+        assert!(!agent.accept_version(first_a, Ok("old A".into())));
+        assert!(!agent.accept_version(b, Err("old B".into())));
+        assert!(agent.version.is_none());
+        assert_eq!(agent.request_version(false), None);
+        let current_a = agent.request_version(true).unwrap();
+        assert!(agent.accept_version(current_a, Ok("current A".into())));
+        assert!(!agent.accept_version(b, Ok("old B".into())));
+        assert!(!agent.accept_version(first_a, Ok("old A".into())));
+        assert_eq!(agent.version, Some(Ok("current A".into())));
+        assert_eq!(agent.request_version(true), None);
     }
 }

@@ -67,7 +67,7 @@ pub(super) fn register_navigation_and_settings(ui: &App, controller: &Rc<RefCell
     }
     {
         let c = controller.clone();
-        ui.on_bookmark_browse(move |i| c.borrow().bookmark_browse(i as usize));
+        ui.on_bookmark_browse(move |i| c.borrow_mut().bookmark_browse(i as usize));
     }
     {
         let c = controller.clone();

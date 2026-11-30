@@ -2,9 +2,92 @@
 use super::*;
 use crate::pathinput::Draft;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum FolderTarget {
+    Place(usize),
+    Bookmark(usize),
+    AgentFolders,
+}
+
+pub(super) struct FolderPick {
+    target: FolderTarget,
+    session: u64,
+    request: u64,
+}
+
+#[derive(Default)]
+pub(super) struct FolderPicks {
+    session: u64,
+    open: bool,
+    next_request: u64,
+    latest: HashMap<FolderTarget, u64>,
+}
+
+impl FolderPicks {
+    fn open(&mut self) {
+        self.session += 1;
+        self.open = true;
+        self.latest.clear();
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.latest.clear();
+    }
+
+    fn request(&mut self, target: FolderTarget) -> Option<FolderPick> {
+        if !self.open {
+            return None;
+        }
+        self.next_request += 1;
+        let request = self.next_request;
+        self.latest.insert(target, request);
+        Some(FolderPick {
+            target,
+            session: self.session,
+            request,
+        })
+    }
+
+    fn accept(&mut self, pick: &FolderPick) -> bool {
+        if !self.open
+            || pick.session != self.session
+            || self.latest.get(&pick.target) != Some(&pick.request)
+        {
+            return false;
+        }
+        self.latest.remove(&pick.target);
+        true
+    }
+}
+
+pub(super) struct BookmarkDraft {
+    id: usize,
+    name: String,
+    path: Draft,
+}
+
+fn pick_folder(picks: &mut FolderPicks, target: FolderTarget, start: Option<PathBuf>) {
+    let Some(pick) = picks.request(target) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        if let Some(path) = shell::pick_folder(start.as_deref()) {
+            post(Reply::Picked(pick, path));
+        }
+    });
+}
+
+fn apply_bookmark_pick(rows: &mut [BookmarkDraft], id: usize, path: PathBuf) -> Option<usize> {
+    let index = rows.iter().position(|row| row.id == id)?;
+    rows[index].path = Draft::Saved(Some(path));
+    Some(index)
+}
+
 impl Controller {
     /// Settings dialog (File > 設定): edits a copy of the places until saved.
     pub(super) fn open_settings(&mut self) {
+        self.settings_picks.open();
         let [desktop, documents, pictures, videos, music] = self.config.places.clone();
         let [left, right] = self.config.start.clone();
         self.settings =
@@ -96,9 +179,11 @@ impl Controller {
         }
     }
     pub(super) fn setting_edited(&mut self, i: usize, text: &str) {
+        self.settings_picks.latest.remove(&FolderTarget::Place(i));
         self.settings[i] = Draft::Edited(text.to_string());
     }
     pub(super) fn setting_reset(&mut self, i: usize) {
+        self.settings_picks.latest.remove(&FolderTarget::Place(i));
         self.settings[i] = Draft::default();
         self.settings_rows();
     }
@@ -108,11 +193,7 @@ impl Controller {
             Ok(path) => path.or_else(|| if i < 5 { config::known_folder(i) } else { None }),
             Err(error) => return self.fail(error),
         };
-        std::thread::spawn(move || {
-            if let Some(path) = shell::pick_folder(start.as_deref()) {
-                post(Reply::Picked(i, path));
-            }
-        });
+        pick_folder(&mut self.settings_picks, FolderTarget::Place(i), start);
     }
     pub(super) fn font_filter(&self, query: &str, selected: &str) -> i32 {
         let Some(ui) = self.ui.upgrade() else {
@@ -289,19 +370,19 @@ impl Controller {
                         }
                     }
                 }
-                if program != self.config.agent_path {
-                    self.config.agent_path = program;
-                    self.agent.version = None;
-                    self.agent.version_asked = false;
-                    if ui.get_agent_open() {
-                        self.agent_version();
-                    }
-                }
                 let access = ui.get_settings_agent_access().clamp(0, 2) as usize;
                 self.config.agent_access = agent::Access::ALL[access];
                 self.config.agent_folders = self.settings_agent_folders.clone();
                 self.config.agent_panes = ui.get_settings_agent_panes();
-                self.config.agent_enabled = ui.get_settings_agent_cli() == 0;
+                let enabled = ui.get_settings_agent_cli() == 0;
+                let cli_changed =
+                    program != self.config.agent_path || enabled != self.config.agent_enabled;
+                self.config.agent_path = program;
+                self.config.agent_enabled = enabled;
+                if cli_changed {
+                    self.agent.invalidate_version();
+                    self.agent_version();
+                }
                 ui.set_agent_enabled(self.config.agent_enabled);
                 if !self.config.agent_enabled {
                     // Off means off now: no run goes on behind a closed panel.
@@ -321,6 +402,7 @@ impl Controller {
                 Err(e) => self.fail(format!("設定を保存できません: {e}")),
             }
         }
+        self.settings_picks.close();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_settings_open(false);
             ui.invoke_focus_pane(self.active as i32);
@@ -425,12 +507,19 @@ impl Controller {
     }
     /// Opens the editor on a copy of every bookmark, with row `i` focused.
     pub(super) fn edit_bookmark(&mut self, i: usize) {
+        self.bookmark_picks.open();
         self.bookmark_draft = self
             .config
             .bookmarks
             .iter()
-            .map(|b| (b.name.clone(), Draft::Saved(Some(b.path.clone()))))
+            .enumerate()
+            .map(|(id, b)| BookmarkDraft {
+                id,
+                name: b.name.clone(),
+                path: Draft::Saved(Some(b.path.clone())),
+            })
             .collect();
+        self.next_bookmark_row = self.bookmark_draft.len();
         self.bookmark_rows(i, false);
         if let Some(ui) = self.ui.upgrade() {
             ui.set_bookmark_editing(true);
@@ -444,9 +533,9 @@ impl Controller {
         let rows: Vec<BookmarkRow> = self
             .bookmark_draft
             .iter()
-            .map(|(name, path)| BookmarkRow {
-                name: name.clone().into(),
-                path: path.text().into(),
+            .map(|row| BookmarkRow {
+                name: row.name.clone().into(),
+                path: row.path.text().into(),
             })
             .collect();
         ui.set_bookmark_focus_row(if focus < rows.len() { focus as i32 } else { -1 });
@@ -454,52 +543,77 @@ impl Controller {
         ui.set_bookmark_draft(ModelRc::new(slint::VecModel::from(rows)));
     }
     pub(super) fn bookmark_edited(&mut self, i: usize, path: bool, text: &str) {
-        if let Some((n, p)) = self.bookmark_draft.get_mut(i) {
+        if let Some(row) = self.bookmark_draft.get_mut(i) {
             if path {
-                *p = Draft::Edited(text.to_string());
+                self.bookmark_picks
+                    .latest
+                    .remove(&FolderTarget::Bookmark(row.id));
+                row.path = Draft::Edited(text.to_string());
             } else {
-                *n = text.to_string();
+                row.name = text.to_string();
             }
         }
     }
-    pub(super) fn bookmark_browse(&self, i: usize) {
-        let Some((_, draft)) = self.bookmark_draft.get(i) else {
+    pub(super) fn bookmark_browse(&mut self, i: usize) {
+        let Some(row) = self.bookmark_draft.get(i) else {
             return;
         };
-        let start = match draft.path() {
+        let start = match row.path.path() {
             Ok(path) => path,
             Err(error) => return self.fail(error),
         };
-        std::thread::spawn(move || {
-            if let Some(path) = shell::pick_folder(start.as_deref()) {
-                post(Reply::Picked(BOOKMARK_FOLDER + i, path));
-            }
-        });
+        pick_folder(
+            &mut self.bookmark_picks,
+            FolderTarget::Bookmark(row.id),
+            start,
+        );
     }
-    pub(super) fn bookmark_picked(&mut self, i: usize, path: &Path) {
-        if !self
-            .ui
-            .upgrade()
-            .is_some_and(|ui| ui.get_bookmark_editing())
-        {
+
+    pub(super) fn folder_picked(&mut self, pick: FolderPick, path: PathBuf) {
+        let picks = match pick.target {
+            FolderTarget::Bookmark(_) => &mut self.bookmark_picks,
+            _ => &mut self.settings_picks,
+        };
+        if !picks.accept(&pick) {
             return;
         }
-        if let Some((_, p)) = self.bookmark_draft.get_mut(i) {
-            *p = Draft::Saved(Some(path.to_path_buf()));
-            self.bookmark_rows(i, true);
+        match pick.target {
+            FolderTarget::Bookmark(id) => {
+                if let Some(i) = apply_bookmark_pick(&mut self.bookmark_draft, id, path) {
+                    self.bookmark_rows(i, true);
+                }
+            }
+            FolderTarget::Place(i) => {
+                self.settings[i] = Draft::Saved(Some(path));
+                self.settings_rows();
+            }
+            FolderTarget::AgentFolders => {
+                let path = shell::shell_path(&path);
+                if !self.settings_agent_folders.contains(&path) {
+                    self.settings_agent_folders.push(path);
+                }
+                self.settings_agent_rows();
+            }
         }
     }
     pub(super) fn bookmark_add_current(&mut self) {
         let Some(b) = self.current_bookmark() else {
             return;
         };
-        self.bookmark_draft
-            .push((b.name, Draft::Saved(Some(b.path))));
+        self.bookmark_draft.push(BookmarkDraft {
+            id: self.next_bookmark_row,
+            name: b.name,
+            path: Draft::Saved(Some(b.path)),
+        });
+        self.next_bookmark_row += 1;
         self.bookmark_rows(self.bookmark_draft.len() - 1, false);
     }
     pub(super) fn delete_bookmark(&mut self, i: usize) {
         if i < self.bookmark_draft.len() {
-            self.bookmark_draft.remove(i);
+            let row = self.bookmark_draft.remove(i);
+            self.bookmark_picks
+                .latest
+                .remove(&FolderTarget::Bookmark(row.id));
             self.bookmark_rows(usize::MAX, false);
         }
     }
@@ -514,9 +628,9 @@ impl Controller {
     pub(super) fn bookmark_done(&mut self, save: bool) {
         if save {
             let mut bookmarks = Vec::new();
-            for (i, (name, draft)) in self.bookmark_draft.iter().enumerate() {
-                let name = name.trim();
-                let path = match draft.path() {
+            for (i, row) in self.bookmark_draft.iter().enumerate() {
+                let name = row.name.trim();
+                let path = match row.path.path() {
                     Ok(Some(path)) if !name.is_empty() => path,
                     Err(error) => {
                         self.fail(error);
@@ -540,6 +654,7 @@ impl Controller {
                 Err(e) => self.fail(format!("設定を保存できません: {e}")),
             }
         }
+        self.bookmark_picks.close();
         self.bookmark_draft.clear();
         if let Some(ui) = self.ui.upgrade() {
             ui.set_bookmark_editing(false);
@@ -559,14 +674,13 @@ impl Controller {
     }
     pub(super) fn agent_folder_add(&mut self) {
         let start = self.settings_agent_folders.last().cloned();
-        std::thread::spawn(move || {
-            if let Some(path) = shell::pick_folder(start.as_deref()) {
-                post(Reply::Picked(AGENT_FOLDER, path));
-            }
-        });
+        pick_folder(&mut self.settings_picks, FolderTarget::AgentFolders, start);
     }
     pub(super) fn agent_folder_remove(&mut self, i: usize) {
         if i < self.settings_agent_folders.len() {
+            self.settings_picks
+                .latest
+                .remove(&FolderTarget::AgentFolders);
             self.settings_agent_folders.remove(i);
         }
         self.settings_agent_rows();
@@ -580,5 +694,66 @@ impl Controller {
                 .and_then(|()| shell::open(&file));
             post(Reply::Opened(result));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_picks_are_current_for_their_target_and_edit_session() {
+        let mut settings = FolderPicks::default();
+        settings.open();
+        let old_place = settings.request(FolderTarget::Place(0)).unwrap();
+        let current_place = settings.request(FolderTarget::Place(0)).unwrap();
+        let old_folders = settings.request(FolderTarget::AgentFolders).unwrap();
+        let current_folders = settings.request(FolderTarget::AgentFolders).unwrap();
+        assert!(settings.accept(&current_place));
+        assert!(!settings.accept(&old_place));
+        assert!(!settings.accept(&old_folders));
+        assert!(settings.accept(&current_folders));
+
+        let closing_pick = settings.request(FolderTarget::AgentFolders).unwrap();
+        settings.close();
+        assert!(!settings.accept(&closing_pick));
+        settings.open();
+        let reopened_pick = settings.request(FolderTarget::AgentFolders).unwrap();
+        assert!(!settings.accept(&closing_pick));
+        assert!(settings.accept(&reopened_pick));
+    }
+
+    #[test]
+    fn bookmark_picks_follow_moved_rows_and_ignore_deleted_rows() {
+        let mut rows = Vec::from([0, 1].map(|id| BookmarkDraft {
+            id,
+            name: id.to_string(),
+            path: Draft::default(),
+        }));
+        let mut picks = FolderPicks::default();
+        picks.open();
+        let moved = picks.request(FolderTarget::Bookmark(0)).unwrap();
+        let deleted = picks.request(FolderTarget::Bookmark(1)).unwrap();
+
+        rows.swap(0, 1);
+        assert!(picks.accept(&moved));
+        let path = PathBuf::from(r"C:\chosen");
+        assert_eq!(apply_bookmark_pick(&mut rows, 0, path.clone()), Some(1));
+        assert_eq!(rows[1].path.path().unwrap(), Some(path));
+        assert!(rows[0].path.path().unwrap().is_none());
+
+        rows.remove(0);
+        assert!(picks.accept(&deleted));
+        assert_eq!(
+            apply_bookmark_pick(&mut rows, 1, PathBuf::from(r"C:\deleted")),
+            None
+        );
+
+        let old_session = picks.request(FolderTarget::Bookmark(0)).unwrap();
+        picks.close();
+        picks.open();
+        let new_session = picks.request(FolderTarget::Bookmark(0)).unwrap();
+        assert!(!picks.accept(&old_session));
+        assert!(picks.accept(&new_session));
     }
 }

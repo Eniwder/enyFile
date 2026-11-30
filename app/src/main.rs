@@ -119,15 +119,14 @@ enum Reply {
     Opened(Result<(), String>),
     /// A `shell:` name typed in pane `usize`: its folder, or None when Explorer showed it.
     ShellFolder(usize, u64, Result<Option<PathBuf>, String>),
-    /// Folder chosen in the settings dialog for place `usize`.
-    Picked(usize, PathBuf),
+    Picked(settings::FolderPick, PathBuf),
     /// From the recursive search walk `u64` of a pane.
     Finder(usize, u64, finder::Event),
     /// From agent run `u64` (Ctrl+I).
     Agent(u64, agent::Event),
     /// The settings dialog's hint for an empty agent program field.
     AgentFound(String),
-    AgentVersion(Result<String, String>),
+    AgentVersion(u64, Result<String, String>),
     /// The memory file at startup, accepted as it is when no accepted text is known yet.
     MemoryBaseline(String),
     /// 元に戻す wrote the accepted memory back.
@@ -137,10 +136,6 @@ enum Reply {
     Hash(u64, props::Hashing),
     Usage(u64, props::Measuring),
 }
-/// `Reply::Picked` for 設定 > エージェント's folder list rather than a place.
-const AGENT_FOLDER: usize = 100;
-/// `Reply::Picked` for row `i - BOOKMARK_FOLDER` of the bookmark editor.
-const BOOKMARK_FOLDER: usize = 200;
 thread_local! {
     static CONTROLLER: RefCell<Option<Rc<RefCell<Controller>>>> = const { RefCell::new(None) };
     static SESSION_ENDING: Cell<bool> = const { Cell::new(false) };
@@ -481,7 +476,10 @@ struct Controller {
     settings_font: (String, f32),
     settings_agent_folders: Vec<PathBuf>,
     /// The bookmark editor's copy as typed (name, path), saved by its 保存.
-    bookmark_draft: Vec<(String, pathinput::Draft)>,
+    bookmark_draft: Vec<settings::BookmarkDraft>,
+    next_bookmark_row: usize,
+    bookmark_picks: settings::FolderPicks,
+    settings_picks: settings::FolderPicks,
     agent: Agent,
     drives: Arc<Vec<Drive>>,
     menus: Option<ctxmenu::Menus>,
@@ -1362,26 +1360,11 @@ impl Controller {
                 }
                 Err(e) => self.fail(format!("できませんでした: {e}")),
             },
-            Reply::Picked(i, path) if i >= BOOKMARK_FOLDER => {
-                self.bookmark_picked(i - BOOKMARK_FOLDER, &path)
-            }
-            Reply::Picked(i, path) => {
-                if !self.ui.upgrade().is_some_and(|ui| ui.get_settings_open()) {
-                    return;
-                }
-                if i == AGENT_FOLDER {
-                    let path = shell::shell_path(&path);
-                    if !self.settings_agent_folders.contains(&path) {
-                        self.settings_agent_folders.push(path);
-                    }
-                    self.settings_agent_rows();
-                } else {
-                    self.settings[i] = pathinput::Draft::Saved(Some(path));
-                    self.settings_rows();
-                }
-            }
+            Reply::Picked(pick, path) => self.folder_picked(pick, path),
             Reply::Agent(id, event) => self.agent_event(id, event),
-            Reply::AgentVersion(version) => self.agent_version_received(version),
+            Reply::AgentVersion(generation, version) => {
+                self.agent_version_received(generation, version);
+            }
             Reply::MemoryBaseline(text) => {
                 if self.config.agent_memory_approved.is_none() {
                     self.config.agent_memory_approved = Some(text);
@@ -3062,6 +3045,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings_font: (String::new(), 0.0),
         settings_agent_folders: Vec::new(),
         bookmark_draft: Vec::new(),
+        next_bookmark_row: 0,
+        bookmark_picks: Default::default(),
+        settings_picks: Default::default(),
         agent: Agent::new(),
         drives: Arc::new(Vec::new()),
         menus: ctxmenu::Menus::start(|outcome| {
