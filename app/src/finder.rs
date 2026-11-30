@@ -31,8 +31,6 @@ pub enum Event {
     Found(u64, Vec<Entry>, Option<Completion>),
     /// The tree is bigger than the index limit: queries now walk the disk.
     Overflow,
-    /// Per-file icons (exe, lnk, ...) of the results are ready.
-    Icons,
 }
 
 type QueryControl = Arc<(Mutex<Option<(u64, Pattern)>>, Condvar)>;
@@ -116,13 +114,9 @@ struct Query {
     batch: Vec<Entry>,
     sent: Option<Instant>,
     done: bool,
-    icons: Vec<(Arc<str>, Arc<PathBuf>)>,
 }
 impl Query {
     fn push(&mut self, entry: Entry) {
-        if entry.icon != entry.type_icon {
-            self.icons.push((entry.icon.clone(), entry.path.clone()));
-        }
         self.batch.push(entry);
         self.count += 1;
     }
@@ -169,7 +163,6 @@ impl Walk {
                     batch: Vec::new(),
                     sent: None,
                     done: false,
-                    icons: Vec::new(),
                 });
                 if self.overflow {
                     self.unreadable = 0;
@@ -332,29 +325,14 @@ impl Walk {
         };
         q.done = true;
         let batch = std::mem::take(&mut q.batch);
-        let icons = std::mem::take(&mut q.icons);
-        if !(self.send)(Event::Found(
+        (self.send)(Event::Found(
             q.id,
             batch,
             Some(Completion {
                 limited,
                 unreadable: self.unreadable,
             }),
-        )) {
-            return false;
-        }
-        // Files with their own icon after the list is complete; a new query goes first.
-        let mut loaded = false;
-        for (key, path) in &icons {
-            if self.stop.load(Ordering::Relaxed) || self.control.0.lock().unwrap().is_some() {
-                break;
-            }
-            if crate::icons::get(key).is_none() {
-                crate::icons::ensure_path(key, &crate::shell::shell_path(path));
-                loaded = true;
-            }
-        }
-        !loaded || (self.send)(Event::Icons)
+        ))
     }
 }
 /// Sorting by name then orders the results by relative path.

@@ -526,7 +526,6 @@ impl Controller {
                     self.index_limit
                 ));
             }
-            finder::Event::Icons => self.repaint(p),
         }
     }
 }

@@ -3,7 +3,7 @@
 //! into a Slint image once.
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::{
@@ -29,8 +29,45 @@ pub type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 /// for good, so failures are retried, spaced out so that one folder full of the same kind
 /// (hundreds of .mp4) does not use up every attempt at once.
 type Lookup = (Option<Pixels>, u8, Instant);
-fn store() -> &'static Mutex<HashMap<Arc<str>, Lookup>> {
-    static STORE: OnceLock<Mutex<HashMap<Arc<str>, Lookup>>> = OnceLock::new();
+// At most 16 MiB of 32 × 32 RGBA pixels, plus keys and cache bookkeeping.
+const FILE_LIMIT: usize = 4096;
+#[derive(Default)]
+struct Cache {
+    generic: HashMap<Arc<str>, Lookup>,
+    files: HashMap<Arc<str>, Lookup>,
+    oldest: VecDeque<Arc<str>>,
+}
+impl Cache {
+    fn get(&self, key: &str) -> Option<&Lookup> {
+        // The file-version suffix in listing::entry starts with a NUL.
+        if key.contains('\0') {
+            self.files.get(key)
+        } else {
+            self.generic.get(key)
+        }
+    }
+    fn record(&mut self, key: &Arc<str>, pixels: Option<Pixels>) {
+        let failures = if pixels.is_some() {
+            0
+        } else {
+            self.get(key).map_or(1, |(_, f, _)| f.saturating_add(1))
+        };
+        let lookup = (pixels, failures, Instant::now());
+        if key.contains('\0') {
+            if !self.files.contains_key(key) {
+                if self.files.len() == FILE_LIMIT {
+                    self.files.remove(&self.oldest.pop_front().unwrap());
+                }
+                self.oldest.push_back(key.clone());
+            }
+            self.files.insert(key.clone(), lookup);
+        } else {
+            self.generic.insert(key.clone(), lookup);
+        }
+    }
+}
+fn store() -> &'static Mutex<Cache> {
+    static STORE: OnceLock<Mutex<Cache>> = OnceLock::new();
     STORE.get_or_init(Default::default)
 }
 const ATTEMPTS: u8 = 8;
@@ -42,9 +79,9 @@ pub fn get(key: &str) -> Option<Pixels> {
         .get(key)
         .and_then(|(pixels, _, _)| pixels.clone())
 }
-/// True when `key` has pixels, failed too often, or failed a moment ago.
-fn settled(key: &str) -> bool {
-    store()
+/// True when the worker can try this key now.
+pub fn needs_lookup(key: &str) -> bool {
+    !store()
         .lock()
         .unwrap()
         .get(key)
@@ -53,14 +90,7 @@ fn settled(key: &str) -> bool {
         })
 }
 fn record(key: &Arc<str>, pixels: Option<Pixels>) {
-    let mut store = store().lock().unwrap();
-    let failures = store.get(key).map_or(0, |(_, f, _)| *f);
-    let failures = if pixels.is_some() {
-        failures
-    } else {
-        failures + 1
-    };
-    store.insert(key.clone(), (pixels, failures, Instant::now()));
+    store().lock().unwrap().record(key, pixels);
 }
 
 /// Files whose icon is stored in the file itself: these need a per-file lookup.
@@ -80,7 +110,7 @@ pub fn type_key(ext: &str, directory: bool) -> Arc<str> {
 }
 /// Looks up and caches the type icon (by extension only, no disk access). Worker threads only.
 pub fn ensure_type(key: &Arc<str>, directory: bool) {
-    if settled(key) {
+    if !needs_lookup(key) {
         return;
     }
     let probe = if directory {
@@ -96,9 +126,9 @@ pub fn ensure_type(key: &Arc<str>, directory: bool) {
     record(key, shell_icon(&probe, attributes, SHGFI_USEFILEATTRIBUTES));
 }
 /// Looks up and caches the icon of one file or drive (reads the file). Worker threads only.
-pub fn ensure_path(key: &Arc<str>, path: &Path) {
-    if settled(key) {
-        return;
+pub fn ensure_path(key: &Arc<str>, path: &Path) -> bool {
+    if !needs_lookup(key) {
+        return get(key).is_some();
     }
     let pixels = if stays_local(path) {
         shell_icon(
@@ -114,7 +144,9 @@ pub fn ensure_path(key: &Arc<str>, path: &Path) {
             SHGFI_USEFILEATTRIBUTES,
         )
     };
+    let loaded = pixels.is_some();
     record(key, pixels);
+    loaded
 }
 
 /// A shortcut's icon comes from the place it names (icon file or target). Only local places
@@ -428,6 +460,35 @@ fn icon_pixels(icon: HICON) -> Option<Pixels> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_cache_evicts_old_versions_and_preserves_displayed_pixels() {
+        let mut cache = Cache::default();
+        let generic: Arc<str> = ".ico".into();
+        let old: Arc<str> = "example.ico\0old".into();
+        let new: Arc<str> = "example.ico\0new".into();
+        let pixel = || Pixels::new(SIZE, SIZE);
+        cache.record(&generic, Some(pixel()));
+        cache.record(&old, Some(pixel()));
+        let displayed = slint::Image::from_rgba8(cache.get(&old).unwrap().0.clone().unwrap());
+        cache.record(&old, Some(pixel()));
+        for index in 1..FILE_LIMIT {
+            cache.record(&format!("file{index}.ico\0version").into(), None);
+        }
+
+        cache.record(&new, Some(pixel()));
+
+        assert_eq!(cache.files.len(), FILE_LIMIT);
+        assert_eq!(cache.oldest.len(), FILE_LIMIT);
+        assert!(cache.get(&old).is_none());
+        assert!(cache.get(&new).unwrap().0.is_some());
+        assert!(cache.get(&generic).unwrap().0.is_some());
+        assert_eq!(displayed.to_rgba8().unwrap().width(), SIZE);
+
+        cache.record(&old, Some(pixel()));
+        assert!(cache.get(&old).unwrap().0.is_some());
+        assert!(cache.get("file1.ico\0version").is_none());
+    }
+
     #[test]
     fn saved_shortcut_icon_is_reloaded() {
         let _com = crate::shell::Apartment::new().unwrap();

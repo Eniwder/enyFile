@@ -8,7 +8,7 @@ use slint::{Model, ModelNotify, ModelTracker};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -78,6 +78,7 @@ pub struct RowsModel {
     /// Lower-case extension -> name color (Settings > カラー).
     pub ext_colors: RefCell<Arc<HashMap<String, slint::Color>>>,
     pub notify: ModelNotify,
+    pub file_images: RefCell<HashMap<Arc<str>, slint::Image>>,
 }
 impl RowsModel {
     pub fn slot(&self, row: usize) -> Option<Slot> {
@@ -149,6 +150,42 @@ pub(super) fn icon_image(key: &Arc<str>, fallback: &Arc<str>) -> slint::Image {
     })
 }
 impl RowsModel {
+    /// Keep displayed images alive independently of eviction from the worker cache.
+    pub fn page_icons(&self) -> Vec<(Arc<str>, Arc<PathBuf>)> {
+        let data = self.data.borrow();
+        let start = self.page_start.get();
+        let files: Vec<_> = (start..start + self.row_count())
+            .filter_map(|row| match self.slot(row)? {
+                Slot::Entry(i) => data.rows.get(i),
+                _ => None,
+            })
+            .filter(|entry| entry.icon != entry.type_icon)
+            .collect();
+        let keys: HashSet<_> = files.iter().map(|entry| &entry.icon).collect();
+        let mut images = self.file_images.borrow_mut();
+        images.retain(|key, _| keys.contains(key));
+        files
+            .into_iter()
+            .filter(|entry| !images.contains_key(&entry.icon) && icons::needs_lookup(&entry.icon))
+            .map(|entry| (entry.icon.clone(), entry.path.clone()))
+            .collect()
+    }
+
+    fn entry_icon(&self, entry: &Entry) -> slint::Image {
+        if entry.icon != entry.type_icon {
+            let mut images = self.file_images.borrow_mut();
+            if let Some(image) = images.get(&entry.icon) {
+                return image.clone();
+            }
+            if let Some(pixels) = icons::get(&entry.icon) {
+                let image = slint::Image::from_rgba8(pixels);
+                images.insert(entry.icon.clone(), image.clone());
+                return image;
+            }
+        }
+        icon_image(&entry.type_icon, &entry.type_icon)
+    }
+
     /// All rows: "..", entries, drives.
     pub fn total(&self) -> usize {
         if let Some((aligned, _)) = &*self.compare.borrow() {
@@ -288,7 +325,7 @@ impl RowsModel {
             .iter()
             .any(|s| matches!(s, Cow::Owned(_)));
         Some(Row {
-            icon: icon_image(&entry.icon, &entry.type_icon),
+            icon: self.entry_icon(entry),
             transfer: self.clipboard.borrow().state(&entry.path),
             hidden: entry.hidden(),
             readonly: entry.attributes & 0x1 != 0,

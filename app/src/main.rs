@@ -199,7 +199,10 @@ fn end_session() {
     let _ = slint::quit_event_loop();
 }
 
+type IconRequest = (Arc<str>, Arc<PathBuf>);
+
 struct Mail {
+    icons: Vec<IconRequest>,
     pending: Option<Job>,
     closed: bool,
 }
@@ -212,6 +215,7 @@ impl Worker {
     fn new(pane: usize) -> Self {
         let mail = Arc::new((
             Mutex::new(Mail {
+                icons: Vec::new(),
                 pending: None,
                 closed: false,
             }),
@@ -221,19 +225,38 @@ impl Worker {
         let thread = std::thread::spawn(move || {
             // File type names come from the Shell, which needs COM on this thread.
             let _com = shell::Apartment::new();
+            let (lock, cv) = &*worker;
+            let load_icons = |requests: Vec<IconRequest>| {
+                let mut loaded = false;
+                for (key, path) in requests {
+                    let mail = lock.lock().unwrap();
+                    if mail.closed || mail.pending.is_some() || !mail.icons.is_empty() {
+                        break;
+                    }
+                    drop(mail);
+                    loaded |= icons::ensure_path(&key, &shell::shell_path(&path));
+                }
+                !loaded || post(Reply::Icons(pane))
+            };
             loop {
                 let job = {
-                    let (lock, cv) = &*worker;
                     let mut m = lock.lock().unwrap();
-                    while m.pending.is_none() && !m.closed {
+                    while m.pending.is_none() && m.icons.is_empty() && !m.closed {
                         m = cv.wait(m).unwrap();
                     }
                     if m.closed {
                         return;
                     }
+                    if m.pending.is_none() {
+                        let requests = std::mem::take(&mut m.icons);
+                        drop(m);
+                        if !load_icons(requests) {
+                            return;
+                        }
+                        continue;
+                    }
                     m.pending.take().unwrap()
                 };
-                let fresh = job.source.is_none();
                 if job.automatic {
                     let reason = match shell::wsl_running(&job.path) {
                         Ok(true) => None,
@@ -273,18 +296,6 @@ impl Worker {
                     snapshot.unfiltered = Some(Arc::new(rows));
                     Arc::new(snapshot)
                 });
-                // Files with their own icon (exe, lnk, ...) are looked up after the list shows.
-                let per_file: Vec<(Arc<str>, Arc<PathBuf>)> = match &result {
-                    Ok(snapshot) if fresh => snapshot
-                        .unfiltered
-                        .as_deref()
-                        .unwrap_or(&snapshot.rows)
-                        .iter()
-                        .filter(|e| e.icon != e.type_icon && icons::get(&e.icon).is_none())
-                        .map(|e| (e.icon.clone(), e.path.clone()))
-                        .collect(),
-                    _ => Vec::new(),
-                };
                 // Kind icons the Shell failed to give (it can be busy): asked again below.
                 let mut missing: Vec<(Arc<str>, bool)> = match &result {
                     Ok(snapshot) => snapshot
@@ -302,35 +313,34 @@ impl Worker {
                 if !post(Reply::Listing(pane, job.generation, result)) {
                     return;
                 }
-                if !per_file.is_empty() {
-                    for (key, path) in &per_file {
-                        // A newer request wins: stop and let it run.
-                        if worker.0.lock().unwrap().pending.is_some() {
-                            break;
-                        }
-                        icons::ensure_path(key, &shell::shell_path(path));
-                    }
-                    if !post(Reply::Icons(pane)) {
-                        return;
-                    }
-                }
-                for _ in 0..3 {
+                'retry_types: for _ in 0..3 {
                     if missing.is_empty() {
                         break;
                     }
-                    // Waits on the mailbox, so a new request is not held up by the retry.
-                    let (lock, cv) = &*worker;
-                    let waiting = lock.lock().unwrap();
-                    let waiting = cv
-                        .wait_timeout_while(waiting, icons::RETRY, |m| {
-                            m.pending.is_none() && !m.closed
-                        })
-                        .unwrap()
-                        .0;
-                    if waiting.pending.is_some() || waiting.closed {
-                        break;
+                    // Fill visible file icons during the retry delay. Navigation still wins.
+                    let deadline = Instant::now() + icons::RETRY;
+                    loop {
+                        let waiting = lock.lock().unwrap();
+                        let mut waiting = cv
+                            .wait_timeout_while(
+                                waiting,
+                                deadline.saturating_duration_since(Instant::now()),
+                                |m| m.pending.is_none() && m.icons.is_empty() && !m.closed,
+                            )
+                            .unwrap()
+                            .0;
+                        if waiting.pending.is_some() || waiting.closed {
+                            break 'retry_types;
+                        }
+                        let requests = std::mem::take(&mut waiting.icons);
+                        drop(waiting);
+                        if !load_icons(requests) {
+                            return;
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
                     }
-                    drop(waiting);
                     for (key, directory) in &missing {
                         icons::ensure_type(key, *directory);
                     }
@@ -348,13 +358,23 @@ impl Worker {
     /// Never join this thread from the UI, even when cancellation is unsupported.
     fn cancel(&self) {
         use std::os::windows::io::AsRawHandle;
-        self.mail.0.lock().unwrap().pending = None;
+        let mut mail = self.mail.0.lock().unwrap();
+        mail.pending = None;
+        mail.icons.clear();
+        drop(mail);
         let handle = windows::Win32::Foundation::HANDLE(self.thread.as_raw_handle());
         let _ = unsafe { windows::Win32::System::IO::CancelSynchronousIo(handle) };
     }
+    fn request_icons(&self, icons: Vec<IconRequest>) {
+        let (lock, cv) = &*self.mail;
+        lock.lock().unwrap().icons = icons;
+        cv.notify_one();
+    }
     fn submit(&self, job: Job) {
         let (lock, cv) = &*self.mail;
-        lock.lock().unwrap().pending = Some(job);
+        let mut mail = lock.lock().unwrap();
+        mail.pending = Some(job);
+        mail.icons.clear();
         cv.notify_one();
     }
 }
@@ -923,6 +943,7 @@ impl Controller {
             if self.panes[p].painted.replace(Some(cursor)) != Some(cursor) {
                 ui.invoke_hide_tip(p as i32);
             }
+            self.panes[p].worker.request_icons(model.page_icons());
             for i in 0..model.row_count() {
                 model.notify.row_changed(i);
             }
@@ -2950,6 +2971,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ext_colors: Default::default(),
             drives: RefCell::new(Arc::new(Vec::new())),
             notify: ModelNotify::default(),
+            file_images: Default::default(),
         }),
         worker: Worker::new(p),
         generation: 0,
