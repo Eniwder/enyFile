@@ -3732,6 +3732,19 @@ impl Controller {
             self.find_next(p, !shift);
             return true;
         }
+        if ctrl && !alt && !shift {
+            match letter.as_str() {
+                "1" => {
+                    self.home();
+                    return true;
+                }
+                "2" | "3" | "4" | "5" | "6" => {
+                    self.place((letter.as_bytes()[0] - b'2') as usize);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if ctrl && !alt {
             match letter.as_str() {
                 "l" => {

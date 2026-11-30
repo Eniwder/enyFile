@@ -49,6 +49,7 @@ export global Theme {
 // `spoof`: the name holds characters that reorder or hide text (shown as marks, in red).
 export struct DropHit { pane: int, row: int, in-name: bool }
 export struct DriveButton { letter: string, icon: image, used: float, name: string, capacity: string }
+struct ToolbarPlace { label: string, glyph: string, tint: color, size: length, nudge: length }
 export struct Row { transfer: int, compare: bool, gap: bool, diff: int, diff-pending: bool, size-diff: bool, time-diff: bool, attr-diff: bool, location: string, name: string, ext: string, spoof: bool, size: string, date: string, time: string, attr: string, kind: string, directory: bool, parent: bool, selected: bool, current: bool, hidden: bool, drive: bool, used: float, icon: image, readonly: bool, tinted: bool, tint: color }
 // Menu bar item: `checkable` shows a check column; a separator ignores the rest.
 export struct MenuItem { text: string, command: int, checkable: bool, checked: bool, separator: bool }
@@ -939,6 +940,9 @@ component IconButton inherits Rectangle {
     in property <color> tint: Theme.text;
     in property <length> glyph-size: 19px;
     in property <length> nudge;
+    in property <string> tip;
+    callback show-tip(string, length);
+    callback hide-tip();
     callback clicked;
     width: 38px;
     border-radius: 3px;
@@ -948,7 +952,24 @@ component IconButton inherits Rectangle {
         text: root.glyph; color: root.tint; font-family: "Segoe MDL2 Assets"; font-size: root.glyph-size;
         horizontal-alignment: center; vertical-alignment: center;
     }
-    touch := TouchArea { clicked => { root.clicked(); } }
+    property <bool> tip-shown;
+    Timer {
+        interval: 700ms;
+        running: root.tip != "" && touch.has-hover && !touch.pressed && !root.tip-shown;
+        triggered => {
+            root.tip-shown = true;
+            root.show-tip(root.tip, root.absolute-position.x);
+        }
+    }
+    touch := TouchArea {
+        changed has-hover => {
+            if !self.has-hover && root.tip-shown {
+                root.tip-shown = false;
+                root.hide-tip();
+            }
+        }
+        clicked => { if root.tip-shown { root.hide-tip(); } root.clicked(); }
+    }
 }
 
 // All bookmarks at once, edited as a copy: nothing reaches the config until 保存.
@@ -1958,6 +1979,16 @@ export component App inherits Window {
     }
     init => { Palette.color-scheme = ColorScheme.dark; }
 
+    property <string> place-tip;
+    property <length> place-tip-x;
+    property <[ToolbarPlace]> toolbar-places: [
+        { label: "ホーム", glyph: "\u{E80F}", tint: Theme.text, size: 19px, nudge: -1px },
+        { label: "デスクトップ", glyph: "\u{E75B}", tint: #79aee8, size: 18px, nudge: 0px },
+        { label: "ドキュメント", glyph: "\u{ED25}", tint: #e6c86a, size: 19px, nudge: 0px },
+        { label: "画像", glyph: "\u{EB9F}", tint: #9bc86a, size: 18px, nudge: 0px },
+        { label: "動画", glyph: "\u{E8B2}", tint: #e0904a, size: 19px, nudge: 1px },
+        { label: "音楽", glyph: "\u{E8D6}", tint: #b48ae0, size: 18px, nudge: -0.5px },
+    ];
     // Toolbar: history, then places (paths from the config file) and bookmarks.
     HorizontalLayout {
         x: 6px; y: 26px; width: root.width - 12px; height: 32px; spacing: 2px;
@@ -1967,12 +1998,13 @@ export component App inherits Window {
         FlatButton { width: 36px; text: "△"; font-size: 17px; tint: Theme.key; nudge: -1.33px; clicked => { root.command(root.active-pane, 2); } }
         Rectangle { width: 14px; Rectangle { x: 6px; y: 6px; width: 1px; height: parent.height - 12px; background: Theme.border; } }
         // Home: the active pane's start folder (File > 設定 > 起動時の左 / 右).
-        IconButton { glyph: "\u{E80F}"; tint: Theme.text; glyph-size: 19px; nudge: -1px; clicked => { root.home(); } }
-        IconButton { glyph: "\u{E75B}"; tint: #79aee8; glyph-size: 18px; nudge: 0px; clicked => { root.place(0); } }
-        IconButton { glyph: "\u{ED25}"; tint: #e6c86a; glyph-size: 19px; nudge: 0px; clicked => { root.place(1); } }
-        IconButton { glyph: "\u{EB9F}"; tint: #9bc86a; glyph-size: 18px; nudge: 0px; clicked => { root.place(2); } }
-        IconButton { glyph: "\u{E8B2}"; tint: #e0904a; nudge: 1px; clicked => { root.place(3); } }
-        IconButton { glyph: "\u{E8D6}"; tint: #b48ae0; glyph-size: 18px; nudge: -0.5px; clicked => { root.place(4); } }
+        for item[i] in root.toolbar-places: IconButton {
+            glyph: item.glyph; tint: item.tint; glyph-size: item.size; nudge: item.nudge;
+            tip: item.label + " (Ctrl+" + (i + 1) + ")";
+            show-tip(text, at-x) => { root.place-tip = text; root.place-tip-x = at-x; }
+            hide-tip => { root.place-tip = ""; }
+            clicked => { if i == 0 { root.home(); } else { root.place(i - 1); } }
+        }
         bookmark-button := IconButton {
             glyph: "\u{EB51}"; tint: #e86a8a;
             glyph-size: 17px;
@@ -2239,6 +2271,18 @@ export component App inherits Window {
         y: p0.tip-shown ? p0.tip-y : p1.tip-shown ? p1.tip-y : p2.tip-shown ? p2.tip-y : p3.tip-y;
         background: Theme.dialog; border-width: 1px; border-color: Theme.border-active;
         tip-label := Text { x: 6px; height: parent.height; text: parent.text; color: Theme.text; vertical-alignment: center; }
+    }
+    if root.place-tip != "" : Rectangle {
+        width: min(root.width, place-label.preferred-width + 16px);
+        height: place-label.preferred-height + 12px;
+        x: clamp(root.place-tip-x, 0px, root.width - self.width);
+        y: root.area-y;
+        border-width: 1px; border-radius: 4px; border-color: Theme.border-active;
+        background: Theme.dialog;
+        place-label := Text {
+            x: 8px; width: parent.width - 16px; height: parent.height;
+            text: root.place-tip; color: Theme.text; vertical-alignment: center; overflow: elide;
+        }
     }
     if root.drive-tip-index >= 0 && root.drive-tip-index < root.drive-buttons.length : drive-tip := Rectangle {
         property <DriveButton> drive: root.drive-buttons[root.drive-tip-index];
