@@ -6,10 +6,27 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 /// Typing in the recursive search bar: the query runs once the keys pause this long.
 const TYPING: Duration = Duration::from_millis(120);
 
+#[derive(Default)]
+pub(super) struct SearchWorkers(Vec<std::thread::JoinHandle<()>>);
+
+impl SearchWorkers {
+    fn start<T>(&mut self, spawn: impl FnOnce() -> (T, std::thread::JoinHandle<()>)) -> Option<T> {
+        // A cancelled walk can stay blocked in I/O. Count it until it actually exits.
+        self.0.retain(|worker| !worker.is_finished());
+        if self.0.len() >= 2 {
+            return None;
+        }
+        let (finder, worker) = spawn();
+        self.0.push(worker);
+        Some(finder)
+    }
+}
+
 pub(super) struct Session {
     pub(super) id: u64,
-    pub(super) finder: finder::Finder,
+    pub(super) finder: Option<finder::Finder>,
     root: PathBuf,
+    pending_query: Option<(u64, listing::Pattern)>,
     /// Too many items to keep in memory: queries run on Enter only.
     pub(super) overflow: bool,
 }
@@ -269,21 +286,44 @@ impl Controller {
         }
         self.searches += 1;
         let id = self.searches;
-        let (show_hidden, follow) = (self.config.show_hidden[p], self.config.search_links);
-        let finder = finder::Finder::start(
-            root.clone(),
-            show_hidden,
-            follow,
-            self.index_limit,
-            move |event| post(Reply::Finder(p, id, event)),
-        );
         self.panes[p].finder = Some(Session {
             id,
-            finder,
+            finder: None,
             root,
+            pending_query: None,
             overflow: false,
         });
+        self.start_search_worker(p);
         true
+    }
+
+    fn start_search_worker(&mut self, p: usize) {
+        let pane = &mut self.panes[p];
+        let Some(session) = pane.finder.as_mut().filter(|s| s.finder.is_none()) else {
+            return;
+        };
+        let id = session.id;
+        let Some(finder) = pane.search_workers.start(|| {
+            finder::Finder::start(
+                session.root.clone(),
+                self.config.show_hidden[p],
+                self.config.search_links,
+                self.index_limit,
+                move |event| post(Reply::Finder(p, id, event)),
+            )
+        }) else {
+            return;
+        };
+        if let Some((id, pattern)) = session.pending_query.take() {
+            finder.query(id, pattern);
+        }
+        session.finder = Some(finder);
+    }
+
+    pub(super) fn start_waiting_search_workers(&mut self) {
+        for p in 0..self.panes.len() {
+            self.start_search_worker(p);
+        }
     }
     /// Walks the tree again (F5, Alt+Z) and searches `text`.
     pub(super) fn search_tree(&mut self, p: usize, text: &str) {
@@ -347,8 +387,12 @@ impl Controller {
         self.tree_search = text.to_string();
         let (dir, saved) = (self.data(p).dir.clone(), self.saved(p));
         let pane = &mut self.panes[p];
-        if let Some(session) = &pane.finder {
-            session.finder.query(id, pattern);
+        if let Some(session) = &mut pane.finder {
+            if let Some(finder) = &session.finder {
+                finder.query(id, pattern);
+            } else {
+                session.pending_query = Some((id, pattern));
+            }
         }
         // A sort in flight is of the old results: its reply is dropped by the new generation.
         pane.generation += 1;
@@ -382,6 +426,9 @@ impl Controller {
     }
     /// Leaves the search results for the folder as it was (Esc, "..", Backspace).
     pub(super) fn close_found(&mut self, p: usize) {
+        if let Some(session) = &mut self.panes[p].finder {
+            session.pending_query = None;
+        }
         // The walk stays while the bar is open: the next keys search it again.
         if !self
             .finding
@@ -527,5 +574,52 @@ impl Controller {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn search_slots_stay_occupied_until_workers_exit() {
+        let mut workers = SearchWorkers::default();
+        let (unblock, blocked) = mpsc::channel::<()>();
+        let first = workers.start(|| {
+            (
+                (),
+                std::thread::spawn(move || {
+                    let _ = blocked.recv();
+                }),
+            )
+        });
+        assert!(first.is_some());
+        let (unblock_last, blocked_last) = mpsc::channel::<()>();
+        let second = workers.start(|| {
+            (
+                (),
+                std::thread::spawn(move || {
+                    let _ = blocked_last.recv();
+                }),
+            )
+        });
+        assert!(second.is_some());
+        assert!(
+            workers
+                .start::<()>(|| panic!("no slot available"))
+                .is_none()
+        );
+
+        drop(unblock);
+        // Wait for termination here in the test. Production only checks is_finished.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !workers.0[0].is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(workers.start(|| ((), std::thread::spawn(|| {}))).is_some());
+        assert_eq!(workers.0.len(), 2);
+        drop(unblock_last);
     }
 }

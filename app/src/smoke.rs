@@ -1510,7 +1510,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.borrow_mut().index_limit = crate::finder::INDEX_LIMIT;
                     s.pass("past the index limit the search runs on Enter");
                     // Leaving the results stops the walk.
-                    let stop = c.borrow().panes[0].finder.as_ref().map(|f| f.finder.stopped()).ok_or("no walk")?;
+                    let stop = c.borrow().panes[0].finder.as_ref().and_then(|s| s.finder.as_ref()).map(finder::Finder::stopped).ok_or("no walk")?;
                     ui.invoke_command(0, 2);
                     expect(stop.load(std::sync::atomic::Ordering::Relaxed), "\"..\" stops the walk")?;
                 }
@@ -1887,7 +1887,47 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     ui.invoke_props_close();
                     s.pass("folder properties add up the size, skipping junctions");
                 }
-                78 => return Err("done".into()),
+                78 | 81 | 84 => {
+                    let src = root.join("explorer-src/cut-race.txt");
+                    let dir = root.join("right");
+                    std::fs::write(&src, b"incoming").map_err(|e| e.to_string())?;
+                    std::fs::write(dir.join("cut-race.txt"), b"old").map_err(|e| e.to_string())?;
+                    let owner = hwnd(&ui).ok_or("missing clipboard owner")?;
+                    shell::set_clipboard(owner, &[src], true)?;
+                    c.borrow_mut().paste_into(1, Some(dir));
+                }
+                79 | 82 | 85 => {
+                    if asked(&c).as_ref().map(|(name, kind)| (name.as_str(), *kind))
+                        != Some(("cut-race.txt", paste::Kind::File))
+                    {
+                        return Ok(false);
+                    }
+                    let path = root.join(if s.step == 85 {
+                        "explorer-src/ex_copy.txt"
+                    } else {
+                        "explorer-src/cut-race.txt"
+                    });
+                    let owner = hwnd(&ui).ok_or("missing clipboard owner")?;
+                    shell::set_clipboard(owner, &[path], s.step == 82)?;
+                    ui.invoke_ask_answer(0, "".into(), false);
+                }
+                80 | 83 | 86 => {
+                    if !idle(&c) {
+                        return Ok(false);
+                    }
+                    expect(!root.join("explorer-src/cut-race.txt").exists(), "original cut source moved")?;
+                    expect(std::fs::read(root.join("right/cut-race.txt")).is_ok_and(|b| b == b"incoming"), "original cut overwrote destination")?;
+                    let (files, effect) = clip()?;
+                    let name = if s.step == 86 { "ex_copy.txt" } else { "cut-race.txt" };
+                    expect(files == [name] && (effect & 2 != 0) == (s.step == 83), "new clipboard survived the earlier cut")?;
+                    let message = match s.step {
+                        80 => "cut completion preserves a new copy of the same paths",
+                        83 => "cut completion preserves a new cut with identical contents",
+                        _ => "cut completion preserves a copy of different paths",
+                    };
+                    s.pass(message);
+                }
+                87 => return Err("done".into()),
                 _ => {}
             }
             Ok(true)

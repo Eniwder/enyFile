@@ -451,6 +451,7 @@ struct Pane {
     filter: Option<(String, listing::Pattern)>,
     /// Ctrl+Alt+Shift+F: the walk of the tree, kept while the search bar or results are open.
     finder: Option<Session>,
+    search_workers: search_view::SearchWorkers,
     /// Ctrl+Alt+Shift+F: the list shows search results instead of the folder.
     found: Option<Found>,
     /// Where the cursor was at the last paint (listing, cursor, ".." / drive / gap, page).
@@ -2743,7 +2744,7 @@ fn run_paste(
     if moved && !aborted {
         plan.remove_emptied();
         if !plan.skipped && !missed {
-            shell::finish_cut(&paths);
+            shell::finish_cut(clip.sequence, &paths);
         }
     }
     Ok(PasteOutcome {
@@ -3038,6 +3039,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         typed: Instant::now(),
         filter: None,
         finder: None,
+        search_workers: Default::default(),
         found: None,
         painted: Cell::new(None),
     });
@@ -3295,6 +3297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(c) = c.upgrade() {
                 let Ok(mut controller) = c.try_borrow_mut() else { return };
                 let c = &mut *controller;
+                c.start_waiting_search_workers();
                 c.sync_clipboard_marks();
                 if activity.borrow_mut().retry_redraw(Instant::now()) {
                     if let Some(ui) = c.ui.upgrade() {
@@ -3492,7 +3495,7 @@ mod tests {
             (true, vec!["資料 1.txt", "資料 2.txt"]),
         ] {
             let (tx, rx) = mpsc::channel();
-            let finder = finder::Finder::start(
+            let (finder, _) = finder::Finder::start(
                 start.clone(),
                 false,
                 follow,

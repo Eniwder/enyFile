@@ -303,6 +303,17 @@ pub fn hdrop_bytes(paths: &[PathBuf]) -> Result<Vec<u8>, String> {
 
 struct Clipboard;
 impl Clipboard {
+    fn render_file_drop(&self) -> bool {
+        unsafe { GetClipboardData(CF_HDROP.0 as u32).is_ok() }
+    }
+
+    fn matches_cut_sequence(&self, sequence: u32) -> bool {
+        // A replacement can defer its sequence change until its file drop is rendered.
+        clipboard_sequence() == sequence
+            && self.render_file_drop()
+            && clipboard_sequence() == sequence
+    }
+
     /// Another process may hold the clipboard for a moment; retry briefly instead of failing.
     fn open(owner: Option<HWND>, attempts: u32) -> Result<Self, String> {
         for attempt in 0..attempts {
@@ -536,11 +547,17 @@ pub fn clipboard_file_marks() -> Result<(u32, Vec<PathBuf>, bool), String> {
 pub struct Clip {
     pub paths: Option<Vec<PathBuf>>,
     pub moved: bool,
+    pub sequence: u32,
     data: Option<IDataObject>,
 }
 /// Call on a thread that owns an [`Apartment`].
 pub fn read_clip() -> Result<Clip, String> {
-    let (_, contents) = read_clipboard_contents()?;
+    // Render native file drops before taking the sequence used for cut completion.
+    // OLE GetData can supply the paths without rendering the native format.
+    if let Ok(clipboard) = Clipboard::open(None, 1) {
+        clipboard.render_file_drop();
+    }
+    let (sequence, contents) = read_clipboard_contents()?;
     if contents.paths.is_none() && !contents.virtual_items {
         return Err("クリップボードにファイルがありません".into());
     }
@@ -549,6 +566,7 @@ pub fn read_clip() -> Result<Clip, String> {
         data: contents.paths.is_none().then_some(contents.data),
         paths: contents.paths,
         moved: is_cut(contents.effect),
+        sequence,
     })
 }
 
@@ -1286,18 +1304,37 @@ pub fn duplicate(
 }
 /// After moving cut items: tell the source (delete-on-paste protocol) and clear the clipboard
 /// so a second paste cannot refer to files that are gone. Skipped if the clipboard changed.
-pub fn finish_cut(sources: &[PathBuf]) {
-    unsafe {
-        let Ok(data) = OleGetClipboard() else { return };
-        if hdrop_paths(&data).ok().flatten().as_deref() != Some(sources) {
-            return;
-        }
-        // We did an optimized move, so the source must not delete anything.
-        write_dword(&data, format(w!("Performed DropEffect")), DROPEFFECT_NONE.0);
-        write_dword(&data, format(w!("Paste Succeeded")), DROPEFFECT_MOVE.0);
-        if let Ok(_clipboard) = Clipboard::open(None, 50) {
-            let _ = EmptyClipboard();
-        }
+pub fn finish_cut(sequence: u32, sources: &[PathBuf]) {
+    if sequence == 0 || clipboard_sequence() != sequence {
+        return;
+    }
+    let Ok((current, contents)) = read_clipboard_contents() else {
+        return;
+    };
+    if current != sequence || contents.paths.as_deref() != Some(sources) || !is_cut(contents.effect)
+    {
+        return;
+    }
+    if !Clipboard::open(None, 50).is_ok_and(|clipboard| clipboard.matches_cut_sequence(sequence)) {
+        return;
+    }
+    // Notify the source without holding the native clipboard open. An optimized move
+    // has already removed the sources, so the source must not delete anything.
+    write_dword(
+        &contents.data,
+        format(w!("Performed DropEffect")),
+        DROPEFFECT_NONE.0,
+    );
+    write_dword(
+        &contents.data,
+        format(w!("Paste Succeeded")),
+        DROPEFFECT_MOVE.0,
+    );
+    if let Ok(clipboard) = Clipboard::open(None, 50)
+        // Keep the clipboard open from this check through EmptyClipboard.
+        && clipboard.matches_cut_sequence(sequence)
+    {
+        let _ = unsafe { EmptyClipboard() };
     }
 }
 /// Fallback for clipboard items without file system paths (e.g. some virtual folders):

@@ -30,6 +30,8 @@
 
 自分で書いたファイルパスとCOPY/MOVE情報は装飾に直接使い、書き込み中に記録した番号と定期的な変更検知で外部変更を確認する。外部データの取得に失敗した間は前回の装飾を維持するが、実際の貼り付けは毎回読み取りを行い、取得失敗なら中止する。仮想Shell項目も、移動フラグと一緒に取得したデータオブジェクトを使い、装飾のキャッシュを操作に流用しない。
 
+ファイルパスの切り取り貼り付けでは、読み取り時のシーケンス番号を保持する。完了通知の前と消去の直前に、クリップボードを開いてネイティブのファイルドロップ形式を取得し、その前後で番号が一致することを確認する。消去は開いたまま行う。完了通知や遅延レンダリングなどで番号が変わった場合や、形式の取得に失敗した場合は内容を保持する。
+
 仕様の参照先：[GetClipboardSequenceNumber](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber)、[IDataObject::GetData](https://learn.microsoft.com/en-us/windows/win32/api/objidl/nf-objidl-idataobject-getdata)。
 
 これは全 `unsafe` と依存ライブラリの完全な監査ではない。主にファイル操作、外部クリップボード、資源の寿命を対象にした点検である。

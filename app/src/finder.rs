@@ -50,7 +50,7 @@ impl Finder {
         follow: bool,
         limit: usize,
         send: impl Fn(Event) -> bool + Send + 'static,
-    ) -> Self {
+    ) -> (Self, std::thread::JoinHandle<()>) {
         Self::spawn(
             root,
             show_hidden,
@@ -69,7 +69,7 @@ impl Finder {
         limit: usize,
         send: impl Fn(Event) -> bool + Send + 'static,
         #[cfg(test)] before_wait: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Self {
+    ) -> (Self, std::thread::JoinHandle<()>) {
         let control = Arc::new((Mutex::new(None), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let walk = Walk {
@@ -90,8 +90,8 @@ impl Finder {
             #[cfg(test)]
             before_wait,
         };
-        std::thread::spawn(move || walk.run());
-        Self { control, stop }
+        let worker = std::thread::spawn(move || walk.run());
+        (Self { control, stop }, worker)
     }
     /// Replaces the query being answered; its results come as `Event::Found(id, ..)`.
     pub fn query(&self, id: u64, pattern: Pattern) {
@@ -279,12 +279,15 @@ impl Walk {
             let path = dir.join(&raw.name);
             if raw.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
                 self.queue.push_back(path);
-            } else if self.follow
-                && let Ok(target) = std::fs::canonicalize(&path)
-                && !self.walked.iter().any(|w| target.starts_with(w))
-            {
-                self.walked.push(target);
-                self.queue.push_back(path);
+            } else if self.follow {
+                match std::fs::canonicalize(&path) {
+                    Ok(target) if !self.walked.iter().any(|w| target.starts_with(w)) => {
+                        self.walked.push(target);
+                        self.queue.push_back(path);
+                    }
+                    Ok(_) => {}
+                    Err(_) => self.unreadable += 1,
+                }
             }
         }
         let location = match dir.strip_prefix(&self.root) {
@@ -418,7 +421,8 @@ mod tests {
         (
             Finder::start(root.to_path_buf(), false, false, limit, move |event| {
                 tx.send(event).is_ok()
-            }),
+            })
+            .0,
             rx,
         )
     }
@@ -429,7 +433,7 @@ mod tests {
         let (resume, resumed) = mpsc::channel();
         let (closed, close_done) = mpsc::channel();
         let (worker, worker_done) = mpsc::channel::<()>();
-        let finder = Finder::spawn(
+        let (finder, _) = Finder::spawn(
             tree.0.clone(),
             false,
             false,
@@ -460,6 +464,46 @@ mod tests {
             worker_done.recv_timeout(timeout),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn only_failed_link_resolution_marks_cached_search_incomplete() {
+        let tree = Tree::new("link-resolution");
+        let target = tree.0.join("temporary-target");
+        std::fs::create_dir(&target).unwrap();
+        for (name, destination) in [("cycle", &tree.0), ("broken", &target)] {
+            let output = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(tree.0.join(name))
+                .arg(destination)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        std::fs::remove_dir(&target).unwrap();
+        for (follow, expected) in [(false, 0), (true, 1)] {
+            let (tx, rx) = mpsc::channel();
+            let (finder, worker) =
+                Finder::start(tree.0.clone(), false, follow, INDEX_LIMIT, move |event| {
+                    tx.send(event).is_ok()
+                });
+            for id in [1, 2] {
+                finder.query(id, Pattern::new("*.rs").unwrap());
+                loop {
+                    if let Event::Found(answered, _, Some(done)) =
+                        rx.recv_timeout(Duration::from_secs(10)).unwrap()
+                    {
+                        assert_eq!(answered, id);
+                        assert_eq!(done.unreadable, expected);
+                        break;
+                    }
+                }
+            }
+            drop(finder);
+            worker.join().unwrap();
+        }
+        std::fs::remove_dir(tree.0.join("cycle")).unwrap();
+        std::fs::remove_dir(tree.0.join("broken")).unwrap();
     }
 
     #[test]
