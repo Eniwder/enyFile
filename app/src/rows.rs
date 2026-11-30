@@ -14,6 +14,10 @@ use std::{
     sync::Arc,
 };
 
+fn display_location(entry: &Entry) -> String {
+    entry.location.replace('\\', "/")
+}
+
 pub type Positions = Arc<HashMap<Arc<PathBuf>, usize>>;
 #[derive(Default, Clone)]
 pub struct Snapshot {
@@ -220,16 +224,29 @@ impl RowsModel {
         };
         let (mut name, mut kind) = (String::new(), String::new());
         let start = self.page_start.get();
-        for row in (start..start + self.row_count()).filter_map(|i| self.row_at(i)) {
-            if row.drive || row.gap {
-                continue;
-            }
-            let shown = format!("{}{}", row.location, row.name);
+        let data = self.data.borrow();
+        for row in start..start + self.row_count() {
+            let (location, stem, type_name) = match self.slot(row) {
+                Some(Slot::Entry(i)) => {
+                    let Some(entry) = data.rows.get(i) else {
+                        continue;
+                    };
+                    (
+                        display_location(entry),
+                        entry.stem.as_ref(),
+                        entry.type_name.as_ref(),
+                    )
+                }
+                Some(Slot::Parent) => (String::new(), "..", ""),
+                _ => continue,
+            };
+            let [location, stem] = [location.as_str(), stem].map(listing::visible);
+            let shown = format!("{location}{stem}");
             if guess(&shown) > guess(&name) {
                 name = shown;
             }
-            if guess(&row.kind) > guess(&kind) {
-                kind = row.kind.to_string();
+            if guess(type_name) > guess(&kind) {
+                kind = type_name.to_owned();
             }
         }
         (name, kind)
@@ -318,7 +335,7 @@ impl RowsModel {
                     .copied()
             })
             .flatten();
-        let display_location = entry.location.replace('\\', "/");
+        let display_location = display_location(entry);
         let [location, name, ext] =
             [&display_location, &entry.stem, &entry.ext].map(|s| listing::visible(s));
         let spoof = [&location, &name, &ext]

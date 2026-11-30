@@ -23,26 +23,48 @@ pub enum FolderState {
 
 pub type FolderStates = HashMap<Arc<PathBuf>, FolderState>;
 
-/// Only matched, ordinary folders get a child listing.
-pub fn folder_pairs(old: &[Entry], new: &[Entry]) -> Vec<[Arc<PathBuf>; 2]> {
+/// Matches two listings sorted by `listing::name_order`. Indexes refer to the base listings.
+pub fn match_rows(old: &[Entry], new: &[Entry]) -> Vec<[Option<usize>; 2]> {
     let mut pairs = Vec::new();
-    let mut new = new.iter().peekable();
-    for a in old.iter().take_while(|entry| entry.directory) {
-        while new
-            .peek()
-            .is_some_and(|b| listing::name_order(a, b) == Ordering::Greater)
-        {
-            new.next();
-        }
-        let Some(b) = new.next_if(|b| a.directory == b.directory && a.name_fold == b.name_fold)
-        else {
-            continue;
+    let (mut i, mut j) = (0, 0);
+    loop {
+        let pair = match (old.get(i), new.get(j)) {
+            (Some(a), Some(b)) if a.directory == b.directory && a.name_fold == b.name_fold => {
+                i += 1;
+                j += 1;
+                [Some(i - 1), Some(j - 1)]
+            }
+            (Some(a), Some(b)) if listing::name_order(a, b) == Ordering::Greater => {
+                j += 1;
+                [None, Some(j - 1)]
+            }
+            (Some(_), _) => {
+                i += 1;
+                [Some(i - 1), None]
+            }
+            (None, Some(_)) => {
+                j += 1;
+                [None, Some(j - 1)]
+            }
+            (None, None) => break,
         };
-        if a.path != b.path && (a.attributes | b.attributes) & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
-            pairs.push([a.path.clone(), b.path.clone()]);
-        }
+        pairs.push(pair);
     }
     pairs
+}
+
+/// Only matched, ordinary folders get a child listing.
+pub fn folder_pairs(base: [&[Entry]; 2], pairs: &[[Option<usize>; 2]]) -> Vec<[Arc<PathBuf>; 2]> {
+    pairs
+        .iter()
+        .filter_map(|&[a, b]| {
+            let (a, b) = (&base[0][a?], &base[1][b?]);
+            (a.directory
+                && a.path != b.path
+                && (a.attributes | b.attributes) & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+                .then(|| [a.path.clone(), b.path.clone()])
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,23 +173,19 @@ impl Aligned {
     }
 }
 
-/// Matches `old` and `new` by name (both in `listing::name_order`). Returns the rows and
-/// the entries each side shows, in row order; with `only_diff` equal rows are left out.
-pub fn align(
-    old: &[Entry],
-    new: &[Entry],
+/// Projects the base row matches onto the visible rows, leaving out equal rows in difference mode.
+pub fn align<'a>(
+    base: [&'a [Entry]; 2],
+    pairs: &[[Option<usize>; 2]],
     only_diff: bool,
     folders: &FolderStates,
-) -> (Aligned, [Vec<Entry>; 2]) {
+) -> (Aligned, [Vec<&'a Entry>; 2]) {
     let mut aligned = Aligned::default();
-    let mut shown: [Vec<Entry>; 2] = [Vec::new(), Vec::new()];
-    let (mut i, mut j) = (0, 0);
-    while i < old.len() || j < new.len() {
-        let (a, b) = (old.get(i), new.get(j));
-        let (pair, diff) = match (a, b) {
-            (Some(a), Some(b)) if a.directory == b.directory && a.name_fold == b.name_fold => {
-                i += 1;
-                j += 1;
+    let mut shown = [Vec::new(), Vec::new()];
+    for &[a, b] in pairs {
+        let pair = [a.map(|i| &base[0][i]), b.map(|i| &base[1][i])];
+        let diff = match pair {
+            [Some(a), Some(b)] => {
                 let mut diff = differ(a, b);
                 match folders.get(&a.path) {
                     Some(FolderState::Pending) => diff.pending = true,
@@ -179,39 +197,17 @@ pub fn align(
                     }
                     None => {}
                 }
-                ([Some(a), Some(b)], diff)
+                diff
             }
-            (Some(a), Some(b)) if listing::name_order(a, b) == Ordering::Greater => {
-                j += 1;
-                (
-                    [None, Some(b)],
-                    Diff {
-                        kind: 1,
-                        ..Diff::default()
-                    },
-                )
-            }
-            (Some(a), _) => {
-                i += 1;
-                (
-                    [Some(a), None],
-                    Diff {
-                        kind: 2,
-                        ..Diff::default()
-                    },
-                )
-            }
-            (None, Some(b)) => {
-                j += 1;
-                (
-                    [None, Some(b)],
-                    Diff {
-                        kind: 1,
-                        ..Diff::default()
-                    },
-                )
-            }
-            (None, None) => break,
+            [Some(_), None] => Diff {
+                kind: 2,
+                ..Diff::default()
+            },
+            [None, Some(_)] => Diff {
+                kind: 1,
+                ..Diff::default()
+            },
+            [None, None] => unreachable!("every match contains at least one entry"),
         };
         let count = match diff.kind {
             2 => 0,
@@ -236,7 +232,7 @@ pub fn align(
             if let Some(entry) = pair[side] {
                 indexes[side] = Some(shown[side].len());
                 aligned.rows[side].push(row);
-                shown[side].push(entry.clone());
+                shown[side].push(entry);
             }
         }
         aligned.pairs.push(indexes);
@@ -272,8 +268,25 @@ fn time_differs(a: std::time::SystemTime, b: std::time::SystemTime) -> bool {
 mod tests {
     use super::*;
     use std::{path::PathBuf, sync::Arc, time::UNIX_EPOCH};
-    fn align(old: &[Entry], new: &[Entry], only_diff: bool) -> (Aligned, [Vec<Entry>; 2]) {
-        super::align(old, new, only_diff, &FolderStates::new())
+    fn align<'a>(
+        old: &'a [Entry],
+        new: &'a [Entry],
+        only_diff: bool,
+    ) -> (Aligned, [Vec<&'a Entry>; 2]) {
+        align_with_folders(old, new, only_diff, &FolderStates::new())
+    }
+
+    fn align_with_folders<'a>(
+        old: &'a [Entry],
+        new: &'a [Entry],
+        only_diff: bool,
+        folders: &FolderStates,
+    ) -> (Aligned, [Vec<&'a Entry>; 2]) {
+        super::align([old, new], &match_rows(old, new), only_diff, folders)
+    }
+
+    fn folder_pairs(old: &[Entry], new: &[Entry]) -> Vec<[Arc<PathBuf>; 2]> {
+        super::folder_pairs([old, new], &match_rows(old, new))
     }
 
     fn entry(name: &str, directory: bool, size: u64, secs: u64) -> Entry {
@@ -314,14 +327,17 @@ mod tests {
         let mut old = [entry("folder", true, 0, 0)];
         let new = [entry("folder", true, 0, 0)];
         old[0].path = Arc::new(PathBuf::from("old/folder"));
-        let [[a, _]]: [[Arc<PathBuf>; 2]; 1] = folder_pairs(&old, &new).try_into().unwrap();
+        let base = [old.as_slice(), new.as_slice()];
+        let pairs = match_rows(base[0], base[1]);
+        let [[a, _]]: [[Arc<PathBuf>; 2]; 1] =
+            super::folder_pairs(base, &pairs).try_into().unwrap();
         let mut states = FolderStates::from([(a.clone(), FolderState::Pending)]);
-        let (aligned, _) = super::align(&old, &new, true, &states);
+        let (aligned, _) = super::align(base, &pairs, true, &states);
         assert!(aligned.diffs[0].pending);
         assert_eq!(aligned.pending, 1);
         assert_eq!(aligned.counts, [0; 4]);
         states.remove(&a);
-        let (aligned, _) = super::align(&old, &new, true, &states);
+        let (aligned, _) = super::align(base, &pairs, true, &states);
         assert!(aligned.pairs.is_empty());
         assert_eq!(aligned.counts, [0, 0, 0, 1]);
     }
@@ -351,14 +367,14 @@ mod tests {
         let direct = a.join("direct.txt");
         std::fs::write(&direct, b"only on the old side").unwrap();
         let folders = folder_changes(&old, &new, false, &stop);
-        let (aligned, _) = super::align(&old, &new, true, &folders);
+        let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.diffs[0].kind, 3);
         std::fs::remove_file(direct).unwrap();
 
         std::fs::write(a.join("sub/file.txt"), b"old").unwrap();
         std::fs::write(b.join("sub/FILE.TXT"), b"longer").unwrap();
         let folders = folder_changes(&old, &new, false, &stop);
-        let (aligned, _) = super::align(&old, &new, true, &folders);
+        let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.counts, [0, 0, 1, 0]);
         assert_eq!(aligned.diffs[0].kind, 3);
 
@@ -379,7 +395,7 @@ mod tests {
         new[0].path = Arc::new(b.clone());
         let stop = AtomicBool::new(false);
         let folders = folder_changes(&old, &new, false, &stop);
-        let (aligned, _) = super::align(&old, &new, true, &folders);
+        let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.counts, [0; 4]);
         assert_eq!(aligned.unreadable, 1);
         assert_eq!(aligned.diffs[0].kind, 0);
@@ -398,7 +414,7 @@ mod tests {
             .open(b.join("sub"))
             .unwrap();
         let folders = folder_changes(&old, &new, false, &stop);
-        let (aligned, _) = super::align(&old, &new, true, &folders);
+        let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.counts, [0, 0, 1, 0]);
         assert_eq!(aligned.unreadable, 1);
         assert_eq!(aligned.diffs[0].kind, 3);

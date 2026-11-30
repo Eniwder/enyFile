@@ -23,10 +23,15 @@ pub(super) struct Comparing {
     /// Sort order before the comparison, which shows both sides by name.
     sort: [(usize, bool); 2],
     checking: Option<FolderCheck>,
-    folder_states: Option<compare::FolderStates>,
+    matches: Option<Matches>,
     pub(super) counts: [usize; 4],
     pub(super) pending: usize,
     unreadable: usize,
+}
+
+struct Matches {
+    pairs: Vec<[Option<usize>; 2]>,
+    folders: compare::FolderStates,
 }
 
 struct FolderCheck {
@@ -111,7 +116,7 @@ impl Controller {
             } else {
                 if let Some(c) = &mut self.compare {
                     c.base[side] = data.clone();
-                    c.folder_states = None;
+                    c.matches = None;
                     c.checking = None;
                 }
                 self.recompare();
@@ -160,7 +165,7 @@ impl Controller {
             base: panes.map(|p| self.data(p)),
             sort,
             checking: None,
-            folder_states: None,
+            matches: None,
             counts: [0; 4],
             pending: 0,
             unreadable: 0,
@@ -187,8 +192,10 @@ impl Controller {
         if c.panes.iter().any(|&p| self.panes[p].pending.is_some()) {
             return;
         }
-        let folders = c.folder_states.get_or_insert_with(|| {
-            let pairs = compare::folder_pairs(&c.base[0].rows, &c.base[1].rows);
+        let base = c.base.each_ref().map(|snapshot| snapshot.rows.as_slice());
+        let matches = c.matches.get_or_insert_with(|| {
+            let matches = compare::match_rows(base[0], base[1]);
+            let pairs = compare::folder_pairs(base, &matches);
             let states = pairs
                 .iter()
                 .map(|[a, _]| (a.clone(), compare::FolderState::Pending))
@@ -234,10 +241,12 @@ impl Controller {
                     timer,
                 });
             }
-            states
+            Matches {
+                pairs: matches,
+                folders: states,
+            }
         });
-        let (aligned, shown) =
-            compare::align(&c.base[0].rows, &c.base[1].rows, c.only_diff, folders);
+        let (aligned, shown) = compare::align(base, &matches.pairs, c.only_diff, &matches.folders);
         c.counts = aligned.counts;
         c.pending = aligned.pending;
         c.unreadable = aligned.unreadable;
@@ -282,7 +291,11 @@ impl Controller {
         for (s, rows) in shown.into_iter().enumerate() {
             let p = c.panes[s];
             let base = &c.base[s];
-            let snapshot = Snapshot::new(base.dir.clone(), rows, base.volume.clone());
+            let snapshot = Snapshot::new(
+                base.dir.clone(),
+                rows.into_iter().cloned().collect(),
+                base.volume.clone(),
+            );
             let model = &self.panes[p].model;
             let old = model.selection.borrow().clone();
             let mut selection = Selection::only(
@@ -329,7 +342,13 @@ impl Controller {
     }
     fn apply_folder_checks(&mut self) {
         let Some(c) = &mut self.compare else { return };
-        let (Some(check), Some(states)) = (&c.checking, &mut c.folder_states) else {
+        let (
+            Some(check),
+            Some(Matches {
+                folders: states, ..
+            }),
+        ) = (&c.checking, &mut c.matches)
+        else {
             return;
         };
         let mut updated = false;
