@@ -15,7 +15,13 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE},
-    System::JobObjects::*,
+    System::{
+        Diagnostics::ToolHelp::*,
+        JobObjects::*,
+        Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        },
+    },
 };
 
 // JSONL includes complete messages and aggregated tool output, so allow much more
@@ -222,14 +228,13 @@ pub fn locate(configured: Option<&Path>) -> Result<PathBuf, String> {
 /// The CLI's version for the panel header, e.g. "0.162.0" (Codex prints "codex-cli 0.162.0").
 /// It tells which CLI a change in its events or options came with.
 pub fn version(configured: Option<&Path>) -> Result<String, String> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let program = locate(configured)?;
     let mut child = Command::new(&program)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW.0)
         .spawn()
         .map_err(|e| e.to_string())?;
     let output = read_limited(child.stdout.take().unwrap(), STDERR_BYTES);
@@ -294,6 +299,65 @@ fn writable(request: &Request, mut missing: impl FnMut(&Path)) -> Vec<PathBuf> {
     }
     writable
 }
+// std::process keeps the child process handle but closes its initial thread handle.
+fn resume_child(pid: u32) -> windows::core::Result<()> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut next = Thread32First(snapshot, &mut entry);
+        while next.is_ok() && entry.th32OwnerProcessID != pid {
+            next = Thread32Next(snapshot, &mut entry);
+        }
+        let _ = CloseHandle(snapshot);
+        next?;
+        let thread = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)?;
+        let result = if ResumeThread(thread) == u32::MAX {
+            Err(windows::core::Error::from_thread())
+        } else {
+            Ok(())
+        };
+        let _ = CloseHandle(thread);
+        result
+    }
+}
+
+fn check_writable(request: &Request, writable: &[PathBuf]) -> Result<(), String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("実行ファイルの場所を確認できません: {e}"))?;
+    let app = exe
+        .parent()
+        .ok_or("実行ファイルのフォルダが見つかりません")?;
+    let settings = request
+        .memory
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("設定フォルダが見つかりません")?;
+    let mut ids = crate::pathid::Idents::default();
+    for root in std::iter::once(&request.cwd).chain(writable) {
+        for protected in [app, settings] {
+            match ids.within(protected, root) {
+                Some(false) => {}
+                Some(true) => {
+                    return Err(format!(
+                        "アプリまたは設定フォルダを含むため、このフォルダに書き込み権限を付与できません: {}",
+                        root.display()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "書き込み範囲の安全性を確認できません: {}",
+                        root.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn execute(request: &Request, shared: &Shared, sink: &dyn Fn(Event) -> bool) -> Outcome {
     let program = match codex::locate(request.program.as_deref()) {
         Ok(program) => program,
@@ -318,37 +382,52 @@ fn execute(request: &Request, shared: &Shared, sink: &dyn Fn(Event) -> bool) -> 
             ),
         ));
     });
+    if request.access != Access::Full
+        && let Err(error) = check_writable(request, &writable)
+    {
+        return Outcome::Failed(error);
+    }
     let prompt = codex::prompt(request, &memory, &writable);
     let mut command = codex::command(&program, request, &writable);
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     command
         .current_dir(&request.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW);
+        .creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => return Outcome::Failed(format!("{} を起動できません: {e}", program.display())),
     };
-    // Assigned before the prompt is written, so whatever the agent runs belongs to the job.
+    // Assign the suspended process before it can start any descendants.
     let job = Job::new().and_then(|job| unsafe {
         AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))
             .map_err(|e| e.to_string())?;
         Ok(job)
     });
-    match job {
-        Ok(job) => *shared.job.lock().unwrap() = Some(job),
+    let job = match job {
+        Ok(job) => job,
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
             return Outcome::Failed(format!("子プロセスを管理できません: {e}"));
         }
-    }
+    };
+    let resumed = if shared.cancelled.load(Ordering::SeqCst) {
+        Ok(())
+    } else {
+        resume_child(child.id())
+    };
+    *shared.job.lock().unwrap() = Some(job);
     if shared.cancelled.load(Ordering::SeqCst) {
-        let _ = child.kill();
+        shared.stop();
         let _ = child.wait();
         return Outcome::Cancelled;
+    }
+    if let Err(e) = resumed {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Outcome::Failed(format!("子プロセスを開始できません: {e}"));
     }
     if let Some(mut stdin) = child.stdin.take() {
         std::thread::spawn(move || {
@@ -589,7 +668,28 @@ mod codex {
                 command.args(["-s", "danger-full-access"]);
             }
             Access::Folder | Access::Extra => {
-                command.args(["-s", "workspace-write"]);
+                command.args([
+                    "-c",
+                    "sandbox_workspace_write.network_access=false",
+                    "-c",
+                    "sandbox_workspace_write.writable_roots=[]",
+                    "-c",
+                    "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                    "-c",
+                    "sandbox_workspace_write.exclude_slash_tmp=true",
+                    "-c",
+                    "mcp_servers={}",
+                    "-c",
+                    "features.plugins=false",
+                    "-c",
+                    "features.apps=false",
+                    "-c",
+                    "features.hooks=false",
+                    "-c",
+                    "web_search=\"disabled\"",
+                    "-s",
+                    "workspace-write",
+                ]);
                 for dir in writable {
                     command.arg("--add-dir").arg(dir);
                 }
@@ -949,6 +1049,24 @@ mod tests {
                 "approval_policy=never",
                 "-c",
                 "project_doc_max_bytes=0",
+                "-c",
+                "sandbox_workspace_write.network_access=false",
+                "-c",
+                "sandbox_workspace_write.writable_roots=[]",
+                "-c",
+                "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c",
+                "sandbox_workspace_write.exclude_slash_tmp=true",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "features.plugins=false",
+                "-c",
+                "features.apps=false",
+                "-c",
+                "features.hooks=false",
+                "-c",
+                "web_search=\"disabled\"",
                 "-s",
                 "workspace-write",
                 "--add-dir",
@@ -967,7 +1085,7 @@ mod tests {
             &writable[1..],
         );
         assert_eq!(
-            args(&resumed)[9..],
+            args(&resumed)[27..],
             [
                 "-s",
                 "workspace-write",
