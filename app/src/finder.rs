@@ -236,6 +236,9 @@ impl Walk {
     }
     /// Matches the next part of the kept items against the query.
     fn scan(&mut self) -> bool {
+        if self.stop.load(Ordering::Relaxed) {
+            return false;
+        }
         let Some(q) = self.query.as_mut() else {
             return true;
         };
@@ -300,11 +303,17 @@ impl Walk {
             path: dir,
             location,
         };
+        if !self.overflow && rows.len() > self.limit - self.items.len() && !self.give_up() {
+            return false;
+        }
         if self.overflow {
-            let Some(q) = self.query.as_mut() else {
+            let Some(q) = self.query.as_mut().filter(|q| !q.done) else {
                 return true;
             };
             for raw in rows {
+                if self.stop.load(Ordering::Relaxed) {
+                    return false;
+                }
                 if q.pattern
                     .matches_in(&dir.fold, &raw.name.to_string_lossy().to_lowercase())
                 {
@@ -327,9 +336,6 @@ impl Walk {
             fold: raw.name.to_string_lossy().to_lowercase().into_boxed_str(),
             name: raw.name.into_boxed_os_str(),
         }));
-        if self.items.len() > self.limit {
-            return self.give_up();
-        }
         true
     }
     /// Too many items to keep: the query being answered gets the kept ones first, then
@@ -597,19 +603,29 @@ mod tests {
     #[test]
     fn past_the_index_limit_each_query_walks_again() {
         let tree = Tree::new("overflow");
-        let (finder, rx) = start(&tree.0, 3);
-        let (found, overflow) = answer(&finder, &rx, 1, "*.rs");
-        assert!(overflow);
-        assert_eq!(
-            found.len(),
-            5,
-            "the kept items and the rest of the walk: {found:?}"
-        );
-        std::fs::remove_file(tree.0.join(r"a\b\deep.rs")).unwrap();
-        assert_eq!(
-            answer(&finder, &rx, 2, "deep").0,
-            Vec::<String>::new(),
-            "the second query reads the disk again"
-        );
+        let deep = tree.0.join(r"a\b\deep.rs");
+        // The root has four entries. Exercise switching before any rows are
+        // indexed and switching after the index has reached the limit exactly.
+        for limit in [3, 4] {
+            std::fs::write(&deep, "").unwrap();
+            let (finder, rx) = start(&tree.0, limit);
+            let (found, overflow) = answer(&finder, &rx, 1, "*.rs");
+            assert!(overflow);
+            assert_eq!(
+                found,
+                [
+                    r"top.rs",
+                    r"a\mid.rs",
+                    r"src\y.rs",
+                    r"a\b\deep.rs",
+                    r"c\src\x.rs"
+                ]
+            );
+            std::fs::remove_file(&deep).unwrap();
+            assert!(
+                answer(&finder, &rx, 2, "deep").0.is_empty(),
+                "the second query reads the disk again"
+            );
+        }
     }
 }
