@@ -138,19 +138,17 @@ thread_local! {
     /// Slint images made from icon pixels, once per icon key (UI thread only).
     static IMAGES: RefCell<HashMap<Arc<str>, slint::Image>> = RefCell::new(HashMap::new());
 }
-/// The icon for `key`, or the `fallback` (type icon) while a per-file icon is still loading.
-pub(super) fn icon_image(key: &Arc<str>, fallback: &Arc<str>) -> slint::Image {
+/// The shared image for a type or drive icon.
+pub(super) fn icon_image(key: &Arc<str>) -> slint::Image {
     IMAGES.with(|images| {
         let mut images = images.borrow_mut();
-        for key in [key, fallback] {
-            if let Some(image) = images.get(key) {
-                return image.clone();
-            }
-            if let Some(pixels) = icons::get(key) {
-                let image = slint::Image::from_rgba8(pixels);
-                images.insert(key.clone(), image.clone());
-                return image;
-            }
+        if let Some(image) = images.get(key) {
+            return image.clone();
+        }
+        if let Some(pixels) = icons::get(key) {
+            let image = slint::Image::from_rgba8(pixels);
+            images.insert(key.clone(), image.clone());
+            return image;
         }
         slint::Image::default()
     })
@@ -189,7 +187,7 @@ impl RowsModel {
                 return image;
             }
         }
-        icon_image(&entry.type_icon, &entry.type_icon)
+        icon_image(&entry.type_icon)
     }
 
     /// All rows: "..", entries, drives.
@@ -283,7 +281,7 @@ impl RowsModel {
                     directory: true,
                     parent: true,
                     current: self.on_parent(),
-                    icon: icon_image(&folder, &folder),
+                    icon: icon_image(&folder),
                     ..Row::default()
                 });
             }
@@ -306,7 +304,7 @@ impl RowsModel {
                         0.0
                     },
                     current: self.special.get() == Some(Special::Drive(i)),
-                    icon: icon_image(&drive.icon, &drive.icon),
+                    icon: icon_image(&drive.icon),
                     ..Row::default()
                 });
             }
@@ -375,5 +373,52 @@ impl RowsModel {
             attr_diff: diff.is_some_and(|d| d.attr),
             ..Row::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_icon_uses_the_type_icon_before_and_after_lookup() {
+        let _ole = crate::shell::Apartment::new().unwrap();
+        let model = RowsModel {
+            clipboard: Default::default(),
+            compare: Default::default(),
+            data: Default::default(),
+            selection: Default::default(),
+            drives: Default::default(),
+            special: Default::default(),
+            page_start: Default::default(),
+            page_size: Default::default(),
+            ext_colors: Default::default(),
+            notify: Default::default(),
+            file_images: Default::default(),
+        };
+        let dir = std::env::temp_dir();
+        let name = format!("enyfile-missing-icon-{}.exe", std::process::id());
+        let entry = listing::entry(
+            &dir,
+            listing::Raw {
+                name: name.into(),
+                size: 0,
+                modified: std::time::UNIX_EPOCH,
+                attributes: 0,
+                directory: false,
+            },
+        );
+        assert_ne!(entry.icon, entry.type_icon);
+        assert!(icons::needs_lookup(&entry.icon));
+        let expected = icon_image(&entry.type_icon).to_rgba8().unwrap();
+        let check_fallback = || {
+            let actual = model.entry_icon(&entry).to_rgba8().unwrap();
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+            assert!(model.file_images.borrow().is_empty());
+        };
+        check_fallback();
+        assert!(!icons::ensure_path(&entry.icon, &entry.path));
+        assert!(!icons::needs_lookup(&entry.icon));
+        check_fallback();
     }
 }

@@ -1923,7 +1923,7 @@ impl Controller {
                     .iter()
                     .map(|drive| DriveButton {
                         letter: drive_of(&drive.root).unwrap_or_default().into(),
-                        icon: rows::icon_image(&drive.icon, &drive.icon),
+                        icon: rows::icon_image(&drive.icon),
                         name: listing::visible(&drive.name).as_ref().into(),
                         capacity: if drive.total == 0 {
                             "容量情報を取得できません".into()
