@@ -117,7 +117,16 @@ pub fn read(path: &Path) -> Result<Info, String> {
 pub fn usage(
     root: &Path,
     cancel: &AtomicBool,
+    progress: impl FnMut(&Usage) -> bool,
+) -> Result<Option<Usage>, String> {
+    usage_with_metadata(root, cancel, progress, std::fs::DirEntry::metadata)
+}
+
+fn usage_with_metadata(
+    root: &Path,
+    cancel: &AtomicBool,
     mut progress: impl FnMut(&Usage) -> bool,
+    mut metadata: impl FnMut(&std::fs::DirEntry) -> std::io::Result<std::fs::Metadata>,
 ) -> Result<Option<Usage>, String> {
     const BATCH: usize = 512;
     let mut total = Usage::default();
@@ -142,20 +151,19 @@ pub fn usage(
                 partial = true;
                 break;
             };
-            let Ok(meta) = entry.metadata() else {
-                partial = true;
-                continue;
-            };
             // is_symlink: a reparse point with a name-surrogate tag (junction, symbolic link,
             // mount point), not a cloud placeholder, which holds real data.
-            if meta.file_type().is_symlink() {
-                total.links += 1;
-            } else if meta.is_dir() {
-                total.folders += 1;
-                pending.push(entry.path());
-            } else {
-                total.files += 1;
-                total.size += meta.len();
+            match metadata(&entry) {
+                Ok(meta) if meta.file_type().is_symlink() => total.links += 1,
+                Ok(meta) if meta.is_dir() => {
+                    total.folders += 1;
+                    pending.push(entry.path());
+                }
+                Ok(meta) => {
+                    total.files += 1;
+                    total.size += meta.len();
+                }
+                Err(_) => partial = true,
             }
             if (n + 1) % BATCH == 0 && (cancel.load(Ordering::Relaxed) || !progress(&total)) {
                 return Ok(None);
@@ -996,6 +1004,65 @@ mod tests {
         assert!(read(&dir).unwrap().streams.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn usage_checks_progress_and_cancellation_at_a_failed_metadata_boundary() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("enyfile-usage-errors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..513 {
+            std::fs::write(dir.join(i.to_string()), b"x").unwrap();
+        }
+        let count = Cell::new(0);
+        let cancel = AtomicBool::new(false);
+        let mut checkpoints = Vec::new();
+        let total = usage_with_metadata(
+            &dir,
+            &cancel,
+            |total| {
+                checkpoints.push(count.get());
+                assert_eq!(
+                    (count.get(), total.files, total.size, total.unreadable),
+                    if count.get() == 512 {
+                        (512, 511, 511, 0)
+                    } else {
+                        (513, 512, 512, 1)
+                    }
+                );
+                true
+            },
+            |entry| {
+                count.set(count.get() + 1);
+                if count.get() == 512 {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    entry.metadata()
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(checkpoints, [512, 513]);
+        assert_eq!(total.unreadable, 1);
+
+        count.set(0);
+        let result = usage_with_metadata(
+            &dir,
+            &cancel,
+            |_| panic!("cancellation should precede progress"),
+            |_| {
+                count.set(count.get() + 1);
+                if count.get() == 512 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(count.get(), 512);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn folder_usage_skips_links() {
         let dir = std::env::temp_dir().join(format!("enyfile-usage-{}", std::process::id()));
