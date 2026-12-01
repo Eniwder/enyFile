@@ -1497,22 +1497,7 @@ impl Controller {
         if changed || focus_list {
             self.set_path(p, &data.dir);
         }
-        if let Some(ui) = self.ui.upgrade() {
-            let crumbs: Vec<slint::SharedString> = Self::crumbs(&data.dir)
-                .into_iter()
-                .map(|(label, _)| label.into())
-                .collect();
-            let crumbs = ModelRc::new(slint::VecModel::from(crumbs));
-            match p {
-                0 => ui.set_p0_crumbs(crumbs),
-                1 => ui.set_p1_crumbs(crumbs),
-                2 => ui.set_p2_crumbs(crumbs),
-                _ => ui.set_p3_crumbs(crumbs),
-            }
-            if focus_list && self.active == p {
-                ui.invoke_focus_pane(p as i32);
-            }
-        }
+        self.update_listing_navigation(p, &data.dir, focus_list);
         if let Some(i) = reveal {
             self.reveal(p, i);
         }
@@ -1527,6 +1512,24 @@ impl Controller {
         // Results that came in during a sort or filter of the search results.
         if self.panes[p].found.is_some() {
             self.flush_found(p);
+        }
+    }
+    fn update_listing_navigation(&self, p: usize, dir: &Path, focus_list: bool) {
+        if let Some(ui) = self.ui.upgrade() {
+            let crumbs: Vec<slint::SharedString> = Self::crumbs(dir)
+                .into_iter()
+                .map(|(label, _)| label.into())
+                .collect();
+            let crumbs = ModelRc::new(slint::VecModel::from(crumbs));
+            match p {
+                0 => ui.set_p0_crumbs(crumbs),
+                1 => ui.set_p1_crumbs(crumbs),
+                2 => ui.set_p2_crumbs(crumbs),
+                _ => ui.set_p3_crumbs(crumbs),
+            }
+            if focus_list && self.active == p {
+                ui.invoke_focus_pane(p as i32);
+            }
         }
     }
     /// `row` is a model row. kind: 0 press, 1 release, 2 double click, 3 right click.
@@ -2267,9 +2270,12 @@ impl Controller {
         });
     }
     fn key(&mut self, p: usize, event: slint::language::KeyEvent) -> bool {
-        use slint::platform::Key;
         self.active(p);
-        let data = self.data(p);
+        self.key_command(p, &event) || self.key_in_listing(p, &event)
+    }
+
+    fn key_command(&mut self, p: usize, event: &slint::language::KeyEvent) -> bool {
+        use slint::platform::Key;
         let is = |k: Key| event.text == slint::SharedString::from(k);
         let ctrl = event.modifiers.control;
         let shift = event.modifiers.shift;
@@ -2406,7 +2412,7 @@ impl Controller {
                         .model
                         .selection
                         .borrow_mut()
-                        .select_all(data.positions.clone());
+                        .select_all(self.data(p).positions.clone());
                     self.repaint(p);
                     return true;
                 }
@@ -2477,6 +2483,17 @@ impl Controller {
             self.repaint(p);
             return true;
         }
+        false
+    }
+
+    fn key_in_listing(&mut self, p: usize, event: &slint::language::KeyEvent) -> bool {
+        use slint::platform::Key;
+        let data = self.data(p);
+        let is = |k: Key| event.text == slint::SharedString::from(k);
+        let ctrl = event.modifiers.control;
+        let shift = event.modifiers.shift;
+        let alt = event.modifiers.alt;
+        let letter = event.text.to_lowercase();
         // The cursor moves over model rows: "..", the entries, then the drives.
         let model = self.panes[p].model.clone();
         let rows = model.total();
