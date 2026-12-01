@@ -2735,6 +2735,29 @@ mod tests {
         assert_eq!(destinations.take(), copied);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn replacement_cleans_up_an_old_folder_whose_aside_name_is_too_long_for_shell() {
+        let root = tree("long-aside", &[r"src\Folder\new.txt"]);
+        let old = root.join(r"dst\Folder");
+        let path_length = shell_path(&old).as_os_str().encode_wide().count();
+        let name = "x".repeat(SHELL_MAX - path_length - 1);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(&name), b"old").unwrap();
+        assert!(!exceeds_shell(&old, &old, 0, 0).unwrap());
+        assert!(exceeds_shell(&old, &old.with_file_name("Folder~enyfile-old"), 0, 0).unwrap());
+        let _ole = Apartment::new().unwrap();
+        let plan = replace_plan(&root);
+        let done = transfer(&plan, None).unwrap();
+        assert!(
+            !done.aborted && !done.missed && done.kept.is_empty(),
+            "{:?}",
+            done.kept
+        );
+        assert!(old.join("new.txt").is_file());
+        assert!(!old.with_file_name("Folder~enyfile-old").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Past MAX_PATH the copy engine fails partway: a move within the volume is one rename
     /// here, anything else is refused before a single item moves.
     #[test]

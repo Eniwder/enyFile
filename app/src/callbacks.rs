@@ -347,7 +347,7 @@ pub(super) fn register_input_and_close(ui: &App, controller: &Rc<RefCell<Control
             let Ok(mut c) = c.try_borrow_mut() else {
                 return slint::CloseRequestResponse::KeepWindowShown;
             };
-            if c.operations != 0 {
+            if c.operations != 0 || super::dnd::is_dragging() {
                 c.message("ファイル操作が完了してからウィンドウを閉じてください");
                 return slint::CloseRequestResponse::KeepWindowShown;
             }
