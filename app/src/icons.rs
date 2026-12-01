@@ -4,6 +4,7 @@
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::{
     collections::{HashMap, VecDeque},
+    io::Read,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
@@ -185,10 +186,23 @@ fn stays_local(path: &Path) -> bool {
         .to_lowercase();
     let named = match ext.as_str() {
         "lnk" => link_places(path).filter(|places| !places.is_empty()),
-        "url" => std::fs::read(path).ok().map(|bytes| url_places(&bytes)),
+        "url" => read_url_places(path),
         _ => return true,
     };
     named.is_some_and(|places| places.iter().all(|p| local(p)))
+}
+
+// Internet shortcuts contain a URL and a few settings. Allow room for both
+// encodings and read one extra byte to detect an incomplete read at the limit.
+const URL_BYTES: usize = 64 * 1024;
+fn read_url_places(path: &Path) -> Option<Vec<String>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(URL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= URL_BYTES).then(|| url_places(&bytes))
 }
 /// The shortcut's icon file and target, as stored (not resolved: resolving searches).
 fn link_places(path: &Path) -> Option<Vec<String>> {
@@ -747,6 +761,34 @@ mod tests {
         )
         .unwrap();
         assert!(stays_local(&dir.join("web.url")));
+        let utf16 = |text: &str| {
+            std::iter::once(0xfeff)
+                .chain(text.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let encoded = dir.join("utf16.url");
+        std::fs::write(
+            &encoded,
+            utf16("[InternetShortcut]\r\nURL=https://example.com/\r\n"),
+        )
+        .unwrap();
+        assert!(stays_local(&encoded));
+        std::fs::write(
+            &encoded,
+            utf16("[InternetShortcut]\r\nURL=file://server/share/file\r\n"),
+        )
+        .unwrap();
+        assert!(!stays_local(&encoded));
+
+        let bounded = dir.join("bounded.url");
+        let mut bytes = b"[InternetShortcut]\r\nURL=https://example.com/\r\n".to_vec();
+        bytes.resize(URL_BYTES, b' ');
+        std::fs::write(&bounded, &bytes).unwrap();
+        assert!(stays_local(&bounded));
+        bytes.push(b' ');
+        std::fs::write(&bounded, bytes).unwrap();
+        assert!(!stays_local(&bounded));
         assert!(stays_local(&dir.join("other.exe")));
         let _ = std::fs::remove_dir_all(&dir);
     }
