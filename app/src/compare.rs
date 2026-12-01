@@ -130,12 +130,15 @@ pub fn compare_children(
                         }
                     }
                 }
+                if result.changed {
+                    return Some(result);
+                }
             }
-            result.changed |= a.peek().is_some() || b.peek().is_some();
+            result.changed = a.peek().is_some() || b.peek().is_some();
         } else {
             result.unreadable = true;
         }
-        if result.changed && result.unreadable {
+        if result.changed {
             break;
         }
     }
@@ -477,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_folders_stay_visible_with_or_without_known_differences() {
+    fn unreadable_folders_stay_visible_and_known_differences_stop_the_walk() {
         let root =
             std::env::temp_dir().join(format!("enyfile-folder-unreadable-{}", std::process::id()));
         let a = root.join("old");
@@ -510,9 +513,9 @@ mod tests {
         let folders = folder_changes(&old, &new, false, &stop);
         let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.counts, [0, 0, 1, 0]);
-        assert_eq!(aligned.unreadable, 1);
+        assert_eq!(aligned.unreadable, 0);
         assert_eq!(aligned.diffs[0].kind, 3);
-        assert!(aligned.diffs[0].unreadable);
+        assert!(!aligned.diffs[0].unreadable);
         drop(held);
         std::fs::remove_dir_all(root).unwrap();
     }

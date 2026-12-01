@@ -324,7 +324,7 @@ fn resume_child(pid: u32) -> windows::core::Result<()> {
     }
 }
 
-fn check_writable(request: &Request, writable: &[PathBuf]) -> Result<(), String> {
+fn check_writable(request: &Request, program: &Path, writable: &[PathBuf]) -> Result<(), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("実行ファイルの場所を確認できません: {e}"))?;
     let app = exe
@@ -337,12 +337,14 @@ fn check_writable(request: &Request, writable: &[PathBuf]) -> Result<(), String>
         .ok_or("設定フォルダが見つかりません")?;
     let mut ids = crate::pathid::Idents::default();
     for root in std::iter::once(&request.cwd).chain(writable) {
-        for protected in [app, settings] {
+        // Check the launch path itself so both the named launcher and a symlink's
+        // resolved target are protected by the ancestor check.
+        for protected in [app, settings, program] {
             match ids.within(protected, root) {
                 Some(false) => {}
                 Some(true) => {
                     return Err(format!(
-                        "アプリまたは設定フォルダを含むため、このフォルダに書き込み権限を付与できません: {}",
+                        "アプリ、設定フォルダ、または Codex CLI を含むため、このフォルダに書き込み権限を付与できません: {}",
                         root.display()
                     ));
                 }
@@ -383,7 +385,7 @@ fn execute(request: &Request, shared: &Shared, sink: &dyn Fn(Event) -> bool) -> 
         ));
     });
     if request.access != Access::Full
-        && let Err(error) = check_writable(request, &writable)
+        && let Err(error) = check_writable(request, &program, &writable)
     {
         return Outcome::Failed(error);
     }
@@ -602,8 +604,10 @@ mod codex {
     /// bundled with the ChatGPT extension for VS Code.
     pub fn locate(configured: Option<&Path>) -> Result<PathBuf, String> {
         if let Some(program) = configured {
+            let program = std::path::absolute(program)
+                .map_err(|e| format!("設定の Codex の場所を確認できません: {e}"))?;
             return if program.is_file() {
-                Ok(program.to_path_buf())
+                Ok(program)
             } else {
                 Err(format!(
                     "設定の Codex が見つかりません: {}",
@@ -984,12 +988,26 @@ mod tests {
             powershell.display(), JSON_LINE_BYTES + 1,
         )).unwrap();
         let shared = Shared::default();
-        let request = Request {
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut request = Request {
             program: Some(program),
             cwd: root.clone(),
-            memory: root.join("memory.md"),
+            memory: root.join("agent").join("memory.md"),
             ..request(None, Access::Folder)
         };
+        assert!(matches!(
+            execute(&request, &shared, &|_| true),
+            Outcome::Failed(ref message) if message.contains("Codex CLI を含む")
+        ));
+        request.cwd = work;
+        request.access = Access::Extra;
+        request.extra = vec![root.clone()];
+        assert!(matches!(
+            execute(&request, &shared, &|_| true),
+            Outcome::Failed(ref message) if message.contains("Codex CLI を含む")
+        ));
+        request.extra.clear();
         let started = std::time::Instant::now();
         let outcome = execute(&request, &shared, &|_| true);
         assert!(
