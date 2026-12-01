@@ -47,14 +47,14 @@ type FolderReply = (Arc<PathBuf>, compare::FolderResult);
 struct FolderCheck {
     stop: Arc<AtomicBool>,
     pairs: Arc<Mutex<std::vec::IntoIter<FolderPair>>>,
-    show_hidden: bool,
+    show_hidden: [bool; 2],
     sender: Option<mpsc::Sender<FolderReply>>,
     results: mpsc::Receiver<FolderReply>,
     timer: slint::Timer,
 }
 
 impl FolderCheck {
-    fn new(pairs: Vec<FolderPair>, show_hidden: bool) -> Self {
+    fn new(pairs: Vec<FolderPair>, show_hidden: [bool; 2]) -> Self {
         let (sender, results) = mpsc::channel();
         Self {
             stop: Arc::new(AtomicBool::new(false)),
@@ -257,7 +257,7 @@ impl Controller {
                 .map(|[a, _]| (a.clone(), compare::FolderState::Pending))
                 .collect();
             if !pairs.is_empty() {
-                let show_hidden = c.panes.iter().all(|&p| self.config.show_hidden[p]);
+                let show_hidden = c.panes.map(|p| self.config.show_hidden[p]);
                 let mut check = FolderCheck::new(pairs, show_hidden);
                 check.start_available(&mut self.compare_workers);
                 // Apply completed checks in order, batching bursts into one redraw.
@@ -477,7 +477,7 @@ mod tests {
             }));
         }
         let pair = |name| [Arc::new(PathBuf::from(name)), Arc::new(PathBuf::new())];
-        let mut old = FolderCheck::new(vec![pair("old")], false);
+        let mut old = FolderCheck::new(vec![pair("old")], [false; 2]);
         old.start_available(&mut workers);
         assert_eq!(workers.0.len(), MAX_FOLDER_WORKERS);
         let abandoned = old.pairs.clone();
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(abandoned.lock().unwrap().len(), 0);
 
         let latest = pair("latest");
-        let mut current = FolderCheck::new(vec![latest.clone()], false);
+        let mut current = FolderCheck::new(vec![latest.clone()], [false; 2]);
         current.start_available(&mut workers);
         assert!(matches!(
             current.results.try_recv(),

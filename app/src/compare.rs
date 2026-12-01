@@ -76,12 +76,12 @@ pub struct FolderResult {
 pub fn compare_children(
     old: &Path,
     new: &Path,
-    show_hidden: bool,
+    show_hidden: [bool; 2],
     stop: &AtomicBool,
 ) -> Option<FolderResult> {
     let reparse = FILE_ATTRIBUTE_REPARSE_POINT.0;
     let attributes = |dir: &Path| std::fs::symlink_metadata(dir).map(|m| m.file_attributes());
-    let children = |dir: &Path| {
+    let children = |dir: &Path, show_hidden| {
         listing::scan_folder(dir, show_hidden, true, stop)
             .transpose()
             .map(|scan| {
@@ -109,7 +109,10 @@ pub fn compare_children(
         let ordinary = |attr| attr & reparse == 0;
         if !a.is_ok_and(ordinary) || !b.is_ok_and(ordinary) {
             result.unreadable = true;
-        } else if let (Ok(a), Ok(b)) = (children(&old)?, children(&new)?) {
+        } else if let (Ok(a), Ok(b)) = (
+            children(&old, show_hidden[0])?,
+            children(&new, show_hidden[1])?,
+        ) {
             let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
             while let (Some((an, _)), Some((bn, _))) = (a.peek(), b.peek()) {
                 match an.cmp(bn) {
@@ -358,7 +361,7 @@ mod tests {
     fn folder_changes(
         old: &[Entry],
         new: &[Entry],
-        show_hidden: bool,
+        show_hidden: [bool; 2],
         stop: &AtomicBool,
     ) -> FolderStates {
         folder_pairs(old, new)
@@ -453,18 +456,18 @@ mod tests {
         old[0].path = Arc::new(a.clone());
         new[0].path = Arc::new(b.clone());
         let stop = AtomicBool::new(false);
-        assert!(folder_changes(&old, &new, false, &stop).is_empty());
+        assert!(folder_changes(&old, &new, [false; 2], &stop).is_empty());
 
         let direct = a.join("direct.txt");
         std::fs::write(&direct, b"only on the old side").unwrap();
-        let folders = folder_changes(&old, &new, false, &stop);
+        let folders = folder_changes(&old, &new, [false; 2], &stop);
         let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.diffs[0].kind, 3);
         std::fs::remove_file(direct).unwrap();
 
         std::fs::write(a.join("sub/file.txt"), b"old").unwrap();
         std::fs::write(b.join("sub/FILE.TXT"), b"longer").unwrap();
-        let folders = folder_changes(&old, &new, false, &stop);
+        let folders = folder_changes(&old, &new, [false; 2], &stop);
         let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.counts, [0, 0, 1, 0]);
         assert_eq!(aligned.diffs[0].kind, 3);
@@ -483,7 +486,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(junction.status.success(), "{junction:?}");
-        let result = compare_children(&a, &b, false, &stop).unwrap();
+        let result = compare_children(&a, &b, [false; 2], &stop).unwrap();
         assert_eq!(
             result,
             FolderResult {
@@ -491,13 +494,13 @@ mod tests {
                 changed: false
             }
         );
-        let folders = folder_changes(&old, &new, false, &stop);
+        let folders = folder_changes(&old, &new, [false; 2], &stop);
         let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.diffs.len(), 1);
         assert!(aligned.diffs[0].unreadable);
 
         new[0].attributes |= FILE_ATTRIBUTE_REPARSE_POINT.0;
-        assert!(folder_changes(&old, &new, false, &stop).is_empty());
+        assert!(folder_changes(&old, &new, [false; 2], &stop).is_empty());
     }
 
     #[test]
@@ -554,7 +557,7 @@ mod tests {
                 [old[2].path.clone(), new[2].path.clone()]
             ]
         );
-        let folders = folder_changes(&old, &new, false, &AtomicBool::new(false));
+        let folders = folder_changes(&old, &new, [false; 2], &AtomicBool::new(false));
         for only_diff in [false, true] {
             let (aligned, shown) = align_with_folders(&old, &new, only_diff, &folders);
             assert_eq!(aligned.counts, [0, 0, 2, 1]);
@@ -582,6 +585,57 @@ mod tests {
     }
 
     #[test]
+    fn hidden_items_follow_each_pane_at_every_depth() {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows::{
+            Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW},
+            core::PCWSTR,
+        };
+
+        let _ole = crate::shell::Apartment::new().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("enyfile-hidden-compare-{}", std::process::id()));
+        let dirs = [root.join("old"), root.join("new")];
+        for (dir, name) in dirs.iter().zip(["old.txt", "new.txt"]) {
+            std::fs::create_dir_all(dir.join("child").join("nested")).unwrap();
+            for parent in [dir.clone(), dir.join("child").join("nested")] {
+                let path = parent.join(name);
+                std::fs::write(&path, b"hidden").unwrap();
+                let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                // SAFETY: wide holds the NUL-terminated path for the duration of the call.
+                unsafe {
+                    SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN).unwrap();
+                }
+            }
+        }
+        let stop = AtomicBool::new(false);
+        for old_hidden in [false, true] {
+            for new_hidden in [false, true] {
+                let flags = [old_hidden, new_hidden];
+                let rows = std::array::from_fn::<_, 2, _>(|side| {
+                    let (_, mut rows, incomplete) =
+                        listing::read(&dirs[side], flags[side], || {}).unwrap();
+                    assert!(!incomplete);
+                    rows.sort_by(listing::name_order);
+                    rows
+                });
+                let (direct, _) = align(&rows[0], &rows[1], true);
+                assert_eq!(
+                    &direct.counts[..2],
+                    &[old_hidden as usize, new_hidden as usize]
+                );
+                assert_eq!(direct.unreadable, 0);
+
+                let folders = folder_changes(&rows[0], &rows[1], flags, &stop);
+                let (recursive, _) = align_with_folders(&rows[0], &rows[1], true, &folders);
+                assert_eq!(recursive.counts[2], usize::from(old_hidden || new_hidden));
+                assert_eq!(recursive.unreadable, 0);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unreadable_folders_stay_visible_and_known_differences_stop_the_walk() {
         let root =
             std::env::temp_dir().join(format!("enyfile-folder-unreadable-{}", std::process::id()));
@@ -593,7 +647,7 @@ mod tests {
         old[0].path = Arc::new(a.clone());
         new[0].path = Arc::new(b.clone());
         let stop = AtomicBool::new(false);
-        let folders = folder_changes(&old, &new, false, &stop);
+        let folders = folder_changes(&old, &new, [false; 2], &stop);
         let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.counts, [0; 4]);
         assert_eq!(aligned.unreadable, 1);
@@ -612,7 +666,7 @@ mod tests {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
             .open(b.join("sub"))
             .unwrap();
-        let folders = folder_changes(&old, &new, false, &stop);
+        let folders = folder_changes(&old, &new, [false; 2], &stop);
         let (aligned, _) = align_with_folders(&old, &new, true, &folders);
         assert_eq!(aligned.counts, [0, 0, 1, 0]);
         assert_eq!(aligned.unreadable, 0);
