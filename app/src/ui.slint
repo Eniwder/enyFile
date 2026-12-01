@@ -428,6 +428,7 @@ component AskDialog inherits Rectangle {
     property <bool> renaming;
     property <bool> all;
     property <string> error;
+    property <bool> planned: root.info.kind == 3;
     public function open() {
         root.renaming = false;
         root.all = false;
@@ -465,7 +466,7 @@ component AskDialog inherits Rectangle {
             if e.text.to-lowercase() == "g" { root.choose(4); return accept; }
             if e.text.to-lowercase() == "e" { root.choose(5); return accept; }
             if e.text.to-lowercase() == "c" { root.choose(6); return accept; }
-            if e.text.to-lowercase() == "a" { root.all = !root.all; return accept; }
+            if e.text.to-lowercase() == "a" && !root.planned { root.all = !root.all; return accept; }
             return reject;
         }
     }
@@ -479,16 +480,16 @@ component AskDialog inherits Rectangle {
                 // Measured at the width it wraps to: the layout's own measure falls short.
                 Rectangle {
                     height: notice.preferred-height;
-                    notice := Text { width: parent.width; height: self.preferred-height; text: "貼り付け先には、既に同じ名前のファイル/フォルダが存在します。"; color: Theme.text; wrap: word-wrap; }
+                    notice := Text { width: parent.width; height: self.preferred-height; text: root.planned ? "今回の貼り付けで、同じ名前の項目が作成される予定です。" : "貼り付け先には、既に同じ名前のファイル/フォルダが存在します。"; color: Theme.text; wrap: word-wrap; }
                 }
                 Text { text: root.info.name; font-weight: 700; font-size: 14px; color: Theme.text; overflow: elide; }
                 Rectangle {
                     border-width: 1px; border-color: Theme.border; border-radius: 3px; background: Theme.pane;
                     VerticalLayout {
                         padding: 12px; spacing: 3px;
-                        Text { text: "既存の項目:"; font-weight: 700; color: Theme.text; }
+                        Text { text: root.planned ? "作成予定の項目:" : "既存の項目:"; font-weight: 700; color: Theme.text; }
                         Text { text: root.info.existing-path; color: Theme.text; overflow: elide; }
-                        Text { text: root.info.existing-detail; color: Theme.dim; font-size: 12px; }
+                        if !root.planned : Text { text: root.info.existing-detail; color: Theme.dim; font-size: 12px; }
                         Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Theme.border; } }
                         Text { text: root.info.incoming-label; font-weight: 700; color: Theme.text; }
                         Text { text: root.info.incoming-path; color: Theme.accent; overflow: elide; }
@@ -509,7 +510,7 @@ component AskDialog inherits Rectangle {
                     }
                 }
                 Text { text: root.renaming ? (root.error != "" ? root.error : "Enter 決定  ·  Esc 戻る（拡張子は選択範囲の外）") : ""; color: root.error != "" ? Theme.error : Theme.dim; min-height: 18px; }
-                CheckBox { text: "すべて適用(A)"; checked <=> root.all; }
+                if !root.planned : CheckBox { text: "すべて適用(A)"; checked <=> root.all; }
             }
             VerticalLayout {
                 // Wider with a large font: the longest label sets it. The choices are centered

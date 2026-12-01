@@ -2186,10 +2186,14 @@ impl Controller {
                 paste::Kind::File => 0,
                 paste::Kind::Folder => 1,
                 paste::Kind::Mismatch => 2,
+                paste::Kind::Planned => 3,
             },
             stem: paste::stem_len(&q.auto_name, q.from.directory) as i32,
             existing_path: shown(&q.target).into(),
-            existing_detail: detail(&q.to, q.to.modified > q.from.modified).into(),
+            existing_detail: q.to.as_ref().map_or_else(
+                || "項目の情報を取得できません".into(),
+                |to| detail(to, to.modified > q.from.modified).into(),
+            ),
             incoming_label: if q.moved {
                 "移動する項目:"
             } else {
@@ -2197,7 +2201,12 @@ impl Controller {
             }
             .into(),
             incoming_path: shown(&q.source).into(),
-            incoming_detail: detail(&q.from, q.from.modified > q.to.modified).into(),
+            incoming_detail: detail(
+                &q.from,
+                q.to.as_ref()
+                    .is_some_and(|to| q.from.modified > to.modified),
+            )
+            .into(),
             rename: q.auto_name.clone().into(),
             name: name.into(),
             replaceable: q.replaceable,
@@ -2226,7 +2235,7 @@ impl Controller {
             (2, _) => Answer::Skip,
             (3, _) if self.validate(&name).is_empty() => Answer::Rename(name),
             (4, Kind::Folder) => Answer::Merge,
-            (5, Kind::Folder) => Answer::Replace,
+            (5, Kind::Folder) if q.replaceable => Answer::Replace,
             (6, _) => Answer::Cancel,
             _ => return,
         };

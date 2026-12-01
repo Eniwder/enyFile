@@ -3,7 +3,7 @@
 //! question is answered, so Cancel at any point leaves the file system untouched.
 //! Runs on a worker thread: it stats and lists folders, and blocks while the user decides.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -32,8 +32,10 @@ fn meta(path: &Path) -> Option<Meta> {
 pub enum Kind {
     File,
     Folder,
-    /// A file meets a folder of the same name (or the reverse): only skip or rename.
+    /// The existing item's type differs or could not be read.
     Mismatch,
+    /// The name is already reserved by an earlier operation in this paste.
+    Planned,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
@@ -54,7 +56,7 @@ pub struct Question {
     pub source: PathBuf,
     pub target: PathBuf,
     pub from: Meta,
-    pub to: Meta,
+    pub to: Option<Meta>,
     pub auto_name: String,
     /// The existing folder has a file ID: without one, a swap before the paste runs could
     /// not be detected, so it cannot be replaced.
@@ -135,29 +137,46 @@ pub fn stem_len(name: &str, directory: bool) -> usize {
 }
 /// "name (2).ext", like Explorer's "keep both".
 pub fn auto_name(name: &str, directory: bool, taken: &HashSet<String>) -> String {
+    available_name(name, directory, |name| taken.contains(name))
+}
+
+fn available_name(name: &str, directory: bool, taken: impl Fn(&str) -> bool) -> String {
     let (stem, ext) = name.split_at(stem_len(name, directory));
     (2..)
         .map(|n| format!("{stem} ({n}){ext}"))
-        .find(|candidate| !taken.contains(&fold(candidate)))
+        .find(|candidate| !taken(&fold(candidate)))
         .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum DestinationName {
+    Existing,
+    Planned,
 }
 
 struct Planner<'a> {
     plan: Plan,
     /// Names present or planned per destination folder.
-    names: HashMap<PathBuf, HashSet<String>>,
+    names: HashMap<PathBuf, HashMap<String, DestinationName>>,
     rules: HashMap<Kind, Answer>,
     ask: &'a mut dyn FnMut(Question) -> (Answer, bool),
     ids: crate::pathid::Idents,
 }
 struct Cancelled;
 impl Planner<'_> {
-    fn names(&mut self, dir: &Path) -> Result<&mut HashSet<String>, String> {
+    fn names(&mut self, dir: &Path) -> Result<&mut HashMap<String, DestinationName>, String> {
         if !self.names.contains_key(dir) {
             let set = std::fs::read_dir(dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?
-                .map(|entry| entry.map(|e| fold(&e.file_name().to_string_lossy())))
-                .collect::<Result<HashSet<_>, _>>()
+                .map(|entry| {
+                    entry.map(|e| {
+                        (
+                            fold(&e.file_name().to_string_lossy()),
+                            DestinationName::Existing,
+                        )
+                    })
+                })
+                .collect::<Result<HashMap<_, _>, _>>()
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
             self.names.insert(dir.to_path_buf(), set);
         }
@@ -185,41 +204,49 @@ impl Planner<'_> {
             self.plan.skipped = true;
             return Ok(Ok(()));
         }
+        let folded = fold(&name);
         let names = self.names(dir)?;
-        if !names.contains(&fold(&name)) {
-            names.insert(fold(&name));
+        let Some(destination) = names.get(&folded).copied() else {
+            names.insert(folded, DestinationName::Planned);
             self.push(source, dir, None, true);
             return Ok(Ok(()));
-        }
+        };
         let target = dir.join(&name);
         let from = meta(source).ok_or_else(|| format!("{name} が見つかりません"))?;
         // The item is already here (copied from this folder along with items from others):
         // a copy becomes "name (2)" as when everything comes from this folder; a move has
         // nothing to do. Asking would offer Replace / Overwrite of the item with itself.
-        if self.ids.same(source, &target) == Some(true) {
+        let existing = matches!(destination, DestinationName::Existing);
+        if existing && self.ids.same(source, &target) == Some(true) {
             if !self.plan.moved {
-                let auto = auto_name(&name, from.directory, self.names(dir)?);
-                self.names(dir)?.insert(fold(&auto));
+                let names = self.names(dir)?;
+                let auto = available_name(&name, from.directory, |key| names.contains_key(key));
+                names.insert(fold(&auto), DestinationName::Planned);
                 self.push(source, dir, Some(auto), true);
             }
             return Ok(Ok(()));
         }
-        // Two clipboard items with the same name both land here: the second one conflicts.
-        let to = meta(&target).unwrap_or_else(|| from.clone());
-        let kind = match (from.directory, to.directory) {
-            (true, true) => Kind::Folder,
-            (false, false) => Kind::File,
+        let to = existing.then(|| meta(&target)).flatten();
+        let kind = match (
+            destination,
+            from.directory,
+            to.as_ref().map(|m| m.directory),
+        ) {
+            (DestinationName::Planned, _, _) => Kind::Planned,
+            (_, true, Some(true)) => Kind::Folder,
+            (_, false, Some(false)) => Kind::File,
             _ => Kind::Mismatch,
         };
-        let names = self.names(dir)?;
-        let taken = names.clone();
+        let taken: HashSet<_> = self.names(dir)?.keys().cloned().collect();
         let auto = auto_name(&name, from.directory, &taken);
         // Capture before asking: looking up after the answer would accept a swap
         // made while the confirmation was open. The planner already cached this ID.
         let target_id = if kind == Kind::Folder {
             crate::pathid::ident(&target)
-        } else {
+        } else if kind == Kind::File {
             self.ids.get(&target)
+        } else {
+            None
         };
         // "Replace, apply to all" reaching a folder that cannot be replaced: asked about.
         let rule = self
@@ -241,7 +268,7 @@ impl Planner<'_> {
                     replaceable: target_id.is_some(),
                     taken,
                 });
-                if all && kind != Kind::Mismatch && answer != Answer::Cancel {
+                if all && matches!(kind, Kind::File | Kind::Folder) && answer != Answer::Cancel {
                     self.rules.insert(kind, answer.clone());
                 }
                 answer
@@ -250,7 +277,9 @@ impl Planner<'_> {
         match answer {
             Answer::Cancel => return Ok(Err(Cancelled)),
             Answer::Skip => self.plan.skipped = true,
-            Answer::Newer if from.modified <= to.modified => self.plan.skipped = true,
+            Answer::Newer if to.as_ref().is_some_and(|m| from.modified <= m.modified) => {
+                self.plan.skipped = true;
+            }
             Answer::Overwrite | Answer::Newer if kind == Kind::File => {
                 if self.ids.same(source, &target) != Some(false) {
                     return Err(format!(
@@ -259,12 +288,19 @@ impl Planner<'_> {
                 }
                 self.push(source, dir, None, false);
                 self.plan.ops.last_mut().unwrap().overwrites = Some(Overwrite {
-                    meta: to,
+                    meta: to.unwrap(),
                     id: target_id,
                 });
+                self.names(dir)?.insert(folded, DestinationName::Planned);
             }
             Answer::Rename(new) => {
-                self.names(dir)?.insert(fold(&new));
+                if let Some(error) = name_error(&new, &HashSet::new()) {
+                    return Err(error.into());
+                }
+                let Entry::Vacant(slot) = self.names(dir)?.entry(fold(&new)) else {
+                    return Err("同じ名前が既にあります".into());
+                };
+                slot.insert(DestinationName::Planned);
                 self.push(source, dir, Some(new), true);
             }
             Answer::Merge if kind == Kind::Folder => {
@@ -294,6 +330,7 @@ impl Planner<'_> {
                     .replacements
                     .push(Replacement { path: target, id });
                 self.push(source, dir, None, false);
+                self.names(dir)?.insert(folded, DestinationName::Planned);
             }
             // Overwrite/merge across a file/folder mismatch is not offered; treat as skip.
             _ => self.plan.skipped = true,
@@ -519,6 +556,93 @@ mod tests {
         );
         assert!(plan.replacements.is_empty() && !plan.skipped && !plan.changed());
     }
+    #[test]
+    fn planned_name_conflicts_ask_even_after_an_overwrite_rule() {
+        let _ole = crate::shell::Apartment::new().unwrap();
+        for moved in [false, true] {
+            let f = fixture(if moved {
+                "planned-move"
+            } else {
+                "planned-copy"
+            });
+            let dst = f.0.join("dst");
+            let mut sources = vec![f.0.join("src").join("a.txt")];
+            for (parent, name) in [("one", "b.txt"), ("two", "b.txt"), ("three", "b.txt")] {
+                let source = f.0.join(parent).join(name);
+                std::fs::create_dir(source.parent().unwrap()).unwrap();
+                std::fs::write(&source, parent).unwrap();
+                sources.push(source);
+            }
+            let mut asked = 0;
+            let plan = plan(&sources, &dst, moved, &mut |q| {
+                asked += 1;
+                match asked {
+                    1 => {
+                        assert_eq!(q.kind, Kind::File);
+                        assert!(q.to.is_some());
+                        (Answer::Overwrite, true)
+                    }
+                    2 => {
+                        assert_eq!(q.kind, Kind::Planned);
+                        assert!(q.to.is_none() && !q.replaceable);
+                        assert!(name_error("a (2).txt", &q.taken).is_some());
+                        assert!(name_error("B.TXT", &q.taken).is_some());
+                        (Answer::Rename(q.auto_name), true)
+                    }
+                    3 => {
+                        assert_eq!(q.kind, Kind::Planned);
+                        assert!(name_error("b (2).txt", &q.taken).is_some());
+                        (Answer::Skip, false)
+                    }
+                    _ => unreachable!(),
+                }
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(asked, 3);
+            assert!(plan.skipped);
+            let result = crate::shell::transfer(&plan, None).unwrap();
+            assert!(!result.aborted && !result.missed);
+            assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"a");
+            assert_eq!(std::fs::read(dst.join("b.txt")).unwrap(), b"one");
+            assert_eq!(std::fs::read(dst.join("b (2).txt")).unwrap(), b"two");
+            assert_eq!(std::fs::read(&sources[3]).unwrap(), b"three");
+            assert_eq!(sources[1].exists(), !moved);
+            assert_eq!(sources[2].exists(), !moved);
+        }
+    }
+
+    #[test]
+    fn cancelling_a_planned_conflict_discards_the_whole_plan() {
+        let f = fixture("planned-cancel");
+        let dst = f.0.join("dst");
+        let first = f.0.join("src/a.txt");
+        let second = f.0.join("other/a.txt");
+        std::fs::create_dir(second.parent().unwrap()).unwrap();
+        std::fs::write(&second, "other").unwrap();
+        let mut asked = 0;
+        let cancelled = plan(&[first.clone(), second.clone()], &dst, true, &mut |q| {
+            asked += 1;
+            match asked {
+                1 => {
+                    assert_eq!(q.kind, Kind::File);
+                    (Answer::Overwrite, true)
+                }
+                2 => {
+                    assert_eq!(q.kind, Kind::Planned);
+                    (Answer::Cancel, false)
+                }
+                _ => unreachable!(),
+            }
+        })
+        .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(asked, 2);
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"a-old");
+        assert_eq!(std::fs::read(first).unwrap(), b"a");
+        assert_eq!(std::fs::read(second).unwrap(), b"other");
+    }
+
     #[test]
     fn apply_to_all_cancel_and_replace() {
         let f = fixture("rules");
