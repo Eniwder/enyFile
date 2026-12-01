@@ -82,12 +82,21 @@ pub fn compare_children(
     let reparse = FILE_ATTRIBUTE_REPARSE_POINT.0;
     let attributes = |dir: &Path| std::fs::symlink_metadata(dir).map(|m| m.file_attributes());
     let children = |dir: &Path| {
-        let mut rows: Vec<_> = listing::scan_strict(dir, show_hidden)?
-            .into_iter()
-            .map(|row| (row.name.to_string_lossy().to_lowercase(), row))
-            .collect();
-        rows.sort_unstable_by(|(a, ar), (b, br)| a.cmp(b).then_with(|| ar.name.cmp(&br.name)));
-        Ok::<_, String>(rows)
+        listing::scan_folder(dir, show_hidden, true, stop)
+            .transpose()
+            .map(|scan| {
+                scan.map(|scan| {
+                    let mut rows: Vec<_> = scan
+                        .rows
+                        .into_iter()
+                        .map(|row| (row.name.to_string_lossy().to_lowercase(), row))
+                        .collect();
+                    rows.sort_unstable_by(|(a, ar), (b, br)| {
+                        a.cmp(b).then_with(|| ar.name.cmp(&br.name))
+                    });
+                    rows
+                })
+            })
     };
     let mut result = FolderResult::default();
     let mut pending = vec![(old.to_path_buf(), new.to_path_buf())];
@@ -100,7 +109,7 @@ pub fn compare_children(
         let ordinary = |attr| attr & reparse == 0;
         if !a.is_ok_and(ordinary) || !b.is_ok_and(ordinary) {
             result.unreadable = true;
-        } else if let (Ok(a), Ok(b)) = (children(&old), children(&new)) {
+        } else if let (Ok(a), Ok(b)) = (children(&old)?, children(&new)?) {
             let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
             while let (Some((an, _)), Some((bn, _))) = (a.peek(), b.peek()) {
                 match an.cmp(bn) {
@@ -131,7 +140,7 @@ pub fn compare_children(
                     }
                 }
                 if result.changed {
-                    return Some(result);
+                    return (!stop.load(AtomicOrdering::Relaxed)).then_some(result);
                 }
             }
             result.changed = a.peek().is_some() || b.peek().is_some();
@@ -142,7 +151,7 @@ pub fn compare_children(
             break;
         }
     }
-    Some(result)
+    (!stop.load(AtomicOrdering::Relaxed)).then_some(result)
 }
 
 /// How one row differs. `kind`: 0 same, 1 only on the new side ("+"), 2 only on the old

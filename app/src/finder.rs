@@ -262,11 +262,12 @@ impl Walk {
     /// Reads one folder: kept for later queries, or matched right away past the limit.
     fn read(&mut self, dir: PathBuf) -> bool {
         // Keep readable entries even when some metadata is unavailable.
-        let rows = match listing::scan_partial(&dir, self.show_hidden) {
-            Ok(scan) => {
+        let rows = match listing::scan_folder(&dir, self.show_hidden, false, &self.stop) {
+            Ok(Some(scan)) => {
                 self.unreadable += usize::from(scan.incomplete);
                 scan.rows
             }
+            Ok(None) => return false,
             Err(_) => {
                 self.unreadable += 1;
                 return true;

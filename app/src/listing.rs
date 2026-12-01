@@ -49,7 +49,9 @@ pub fn read(
 ) -> Result<(PathBuf, Vec<Entry>, bool), String> {
     let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
     progress();
-    let Scan { rows, incomplete } = scan_dir(&canonical, show_hidden, false, &mut progress)?;
+    let Scan { rows, incomplete } =
+        scan_dir(&canonical, show_hidden, false, &mut progress, || false)?
+            .expect("ordinary listing cannot be cancelled");
     let rows = rows
         .into_iter()
         .map(|raw| {
@@ -68,17 +70,25 @@ pub struct Raw {
     pub attributes: u32,
     pub directory: bool,
 }
-pub fn scan_strict(dir: &Path, show_hidden: bool) -> Result<Vec<Raw>, String> {
-    scan_dir(dir, show_hidden, true, || {}).map(|result| result.rows)
-}
-
 pub struct Scan {
     pub rows: Vec<Raw>,
     pub incomplete: bool,
 }
 
-pub fn scan_partial(dir: &Path, show_hidden: bool) -> Result<Scan, String> {
-    scan_dir(dir, show_hidden, false, || {})
+/// Returns None on cancellation, discarding any rows collected so far.
+pub fn scan_folder(
+    dir: &Path,
+    show_hidden: bool,
+    strict: bool,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Option<Scan>, String> {
+    scan_dir(
+        dir,
+        show_hidden,
+        strict,
+        || {},
+        || stop.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 fn scan_dir(
@@ -86,26 +96,39 @@ fn scan_dir(
     show_hidden: bool,
     strict: bool,
     mut progress: impl FnMut(),
-) -> Result<Scan, String> {
-    let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
+    stopped: impl Fn() -> bool,
+) -> Result<Option<Scan>, String> {
+    if stopped() {
+        return Ok(None);
+    }
+    let entries = fs::read_dir(dir);
+    if stopped() {
+        return Ok(None);
+    }
+    let entries = entries.map_err(|e| e.to_string())?;
     progress();
     let entries = entries.map(|entry| {
         let entry = entry?;
         progress();
         Ok((entry.file_name(), entry.metadata()))
     });
-    scan_entries(entries, show_hidden, strict)
+    scan_entries(entries, show_hidden, strict, stopped)
 }
 fn scan_entries(
     entries: impl Iterator<Item = io::Result<(OsString, io::Result<fs::Metadata>)>>,
     show_hidden: bool,
     strict: bool,
-) -> Result<Scan, String> {
+    stopped: impl Fn() -> bool,
+) -> Result<Option<Scan>, String> {
     let mut scan = Scan {
         rows: Vec::new(),
         incomplete: false,
     };
     for entry in entries {
+        // Check after enumeration and metadata I/O, before handling either error.
+        if stopped() {
+            return Ok(None);
+        }
         let (name, meta) = entry.map_err(|e| e.to_string())?;
         let meta = match meta {
             Ok(meta) => meta,
@@ -127,7 +150,7 @@ fn scan_entries(
             directory: meta.is_dir(),
         });
     }
-    Ok(scan)
+    Ok((!stopped()).then_some(scan))
 }
 /// The list entry for `raw` in `dir`. Call on a thread with COM initialized.
 pub fn entry(dir: &Path, raw: Raw) -> Entry {
@@ -646,7 +669,7 @@ mod tests {
                 "enumeration disconnected",
             )))
         });
-        assert!(super::scan_entries(entries, false, false).is_err());
+        assert!(super::scan_entries(entries, false, false, || false).is_err());
         assert_eq!(calls, 1);
     }
     use super::*;
@@ -665,11 +688,40 @@ mod tests {
             (io::ErrorKind::NotFound, false),
         ] {
             let unavailable = || Ok((OsString::from("unavailable"), Err(kind.into())));
-            let scan = scan_entries([unavailable(), entry()].into_iter(), true, false).unwrap();
+            let scan = scan_entries([unavailable(), entry()].into_iter(), true, false, || false)
+                .unwrap()
+                .unwrap();
             assert_eq!(scan.incomplete, incomplete);
             assert_eq!(scan.rows.len(), 1);
             assert_eq!(scan.rows[0].name, "visible");
-            assert!(scan_entries([unavailable(), entry()].into_iter(), true, true).is_err());
+            assert!(
+                scan_entries([unavailable(), entry()].into_iter(), true, true, || false).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_scan_discards_rows_even_after_a_metadata_failure() {
+        use std::cell::Cell;
+
+        let metadata = fs::metadata(std::env::current_dir().unwrap()).unwrap();
+        for strict in [false, true] {
+            for fail in [false, true] {
+                let calls = Cell::new(0);
+                let entries = std::iter::from_fn(|| {
+                    calls.set(calls.get() + 1);
+                    let meta = if fail && calls.get() == 2 {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(metadata.clone())
+                    };
+                    Some(Ok((OsString::from("entry"), meta)))
+                })
+                .take(3);
+                let result = scan_entries(entries, true, strict, || calls.get() >= 2);
+                assert!(result.unwrap().is_none());
+                assert_eq!(calls.get(), 2);
+            }
         }
     }
 
@@ -833,13 +885,17 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("01高难度");
         fs::create_dir(&path).unwrap();
-        let result = scan_partial(&dir, true);
+        let _ole = crate::shell::Apartment::new().unwrap();
+        let mut progress = 0;
+        let result = read(&dir, true, || progress += 1);
         fs::remove_dir(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
-        let rows = result.unwrap().rows;
+        let (_, rows, incomplete) = result.unwrap();
+        assert!(!incomplete);
+        assert_eq!(progress, 4);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].name, OsString::from("01高难度"));
-        assert_eq!(visible(&rows[0].name.to_string_lossy()), "01高难度");
+        assert_eq!(rows[0].name, "01高难度");
+        assert_eq!(visible(&rows[0].name), "01高难度");
     }
     #[test]
     fn hidden_characters_become_visible() {
