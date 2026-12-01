@@ -6,7 +6,7 @@ mod smoke;
 #[cfg(test)]
 mod tests;
 pub(super) use smoke::frame_rendered as smoke_frame_rendered;
-pub(super) use smoke::{refresh as smoke_refresh, smoke_modal};
+pub(super) use smoke::{destination_available, refresh as smoke_refresh, smoke_modal};
 
 use super::*;
 use std::os::windows::ffi::OsStrExt;

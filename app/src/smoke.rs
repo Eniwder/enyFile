@@ -72,6 +72,23 @@ fn idle(c: &Rc<RefCell<Controller>>) -> bool {
             p.pending.is_none() && !p.stale && !p.model.data.borrow().dir.as_os_str().is_empty()
         })
 }
+fn check_naming_in_progress(ui: &App, c: &Rc<RefCell<Controller>>) -> Result<(), String> {
+    expect(
+        c.borrow().operations == 1,
+        "naming counts as a file operation",
+    )?;
+    ui.window()
+        .dispatch_event(slint::platform::WindowEvent::CloseRequested);
+    expect(
+        ui.window().is_visible() && ui.get_message().contains("ファイル操作が完了してから"),
+        "closing is blocked during naming",
+    )?;
+    expect(
+        !dnd::destination_available(ui, 1)?,
+        "drop destination is blocked during naming",
+    )
+}
+
 /// The recursive search of pane 0 for `text` is answered and its results are sorted in.
 fn searched(c: &Rc<RefCell<Controller>>, text: &str) -> bool {
     idle(c)
@@ -719,6 +736,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     fkey(&ui, 0, slint::platform::Key::F7);
                     expect(ui.get_name_open() && ui.get_name_initial() == "新しいフォルダ", "F7 opens the new-folder dialog")?;
                     ui.invoke_name_done(true, "新規 A".into());
+                    check_naming_in_progress(&ui, &c)?;
                     // A watch or activation refresh may already be running when creation finishes.
                     let dir = c.borrow().data(0).dir.clone();
                     c.borrow_mut().navigate(0, dir, Mode::Refresh);
@@ -727,6 +745,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     if !idle(&c) || !names(&c, 0).contains(&"新規 A".to_string()) {
                         return Ok(false);
                     }
+                    expect(dnd::destination_available(&ui, 1)?, "drop destination is available after successful creation")?;
                     expect(root.join("left/新規 A").is_dir() && selected(&c, 0) == ["新規 A"], "folder created and selected")?;
                     expect(c.borrow().panes[0].model.special.get().is_none(), "created folder cursor leaves parent/drive row")?;
                     ctrl_key(&ui, 0, "n");
@@ -791,6 +810,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(ui.get_name_initial() == "memo.txt" && ui.get_name_stem() == 4, "F2 opens rename with the stem selected")?;
                     expect(!ui.invoke_name_validate("A.TXT".into()).is_empty(), "rename to an existing name rejected")?;
                     ui.invoke_name_done(true, "memo2.txt".into());
+                    check_naming_in_progress(&ui, &c)?;
                 }
                 31 => {
                     if !idle(&c) || !names(&c, 0).contains(&"memo2.txt".to_string()) {
@@ -1956,7 +1976,32 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(std::fs::read(&memory).is_ok_and(|bytes| bytes == b"memo\n\xff\n"), "invalid UTF-8 is preserved on disk")?;
                     s.pass("invalid UTF-8 is rejected before review and does not change memory");
                 }
-                89 => return Err("done".into()),
+                89 => {
+                    if !idle(&c) {
+                        return Ok(false);
+                    }
+                    c.borrow_mut().open_name(0, NameKind::NewFile);
+                    let path = c.borrow().data(0).dir.join("naming-conflict.txt");
+                    std::fs::write(&path, b"original").map_err(|e| e.to_string())?;
+                    expect(ui.invoke_name_validate("naming-conflict.txt".into()).is_empty(), "conflict is absent from the dialog snapshot")?;
+                    ui.invoke_name_done(true, "naming-conflict.txt".into());
+                    check_naming_in_progress(&ui, &c)?;
+                }
+                90 => {
+                    if c.borrow().operations != 0 {
+                        return Ok(false);
+                    }
+                    expect(ui.get_message_error() && ui.get_message().contains("できませんでした"), "failed naming reports an error")?;
+                    let path = c.borrow().data(0).dir.join("naming-conflict.txt");
+                    expect(std::fs::read(path).is_ok_and(|bytes| bytes == b"original"), "failed creation leaves the existing file intact")?;
+                    expect(dnd::destination_available(&ui, 1)?, "drop destination is available after failed creation")?;
+                    s.pass("naming blocks close and drops until success or failure");
+                }
+                91 => {
+                    ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
+                    expect(!ui.window().is_visible(), "closing is allowed after naming completes")?;
+                    return Err("done".into());
+                }
                 _ => {}
             }
             Ok(true)

@@ -30,7 +30,7 @@ use agent_panel::Agent;
 use compare_view::Comparing;
 use listing::{Drive, Selection};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use rows::{Positions, RowsModel, Slot, Snapshot, Special};
+use rows::{RowsModel, Slot, Snapshot, Special};
 use search_view::{Finding, Found, Session};
 use slint::{ComponentHandle, Model, ModelNotify, ModelRc};
 use std::{
@@ -91,15 +91,14 @@ struct Naming {
     kind: NameKind,
     /// Lower-cased names already in the folder (the renamed item itself excluded).
     taken: HashSet<String>,
-    before: Positions,
 }
 enum Reply {
     /// Per-file icons (exe, lnk, ...) of the listing in this pane are ready.
     Icons(usize),
     Drives(Arc<Vec<Drive>>),
     Menu(ctxmenu::Outcome),
-    /// Rename or creation done: (pane, folder, listing before, result path).
-    Made(usize, PathBuf, Positions, Result<PathBuf, String>),
+    /// Rename or creation done: (pane, folder, result path).
+    Made(usize, PathBuf, Result<PathBuf, String>),
     Listing(usize, u64, Result<Arc<Snapshot>, String>),
     AutomaticSkipped(usize, u64, String),
     Changed(usize, PathBuf),
@@ -1374,23 +1373,26 @@ impl Controller {
                     }
                 }
             }
-            Reply::Made(p, dir, _before, result) => match result {
-                Ok(path) => {
-                    self.message(format!("完了: {}", shown(&path)));
-                    if self.data(p).dir == dir
-                        && self.panes[p].pending.as_ref().is_none_or(|mode| {
-                            matches!(
-                                mode,
-                                Mode::Refresh | Mode::Automatic | Mode::Sort | Mode::Made(_)
-                            )
-                        })
-                        && self.panes[p].found.is_none()
-                    {
-                        self.navigate(p, dir, Mode::Made(Arc::new(path)));
+            Reply::Made(p, dir, result) => {
+                self.operations -= 1;
+                match result {
+                    Ok(path) => {
+                        self.message(format!("完了: {}", shown(&path)));
+                        if self.data(p).dir == dir
+                            && self.panes[p].pending.as_ref().is_none_or(|mode| {
+                                matches!(
+                                    mode,
+                                    Mode::Refresh | Mode::Automatic | Mode::Sort | Mode::Made(_)
+                                )
+                            })
+                            && self.panes[p].found.is_none()
+                        {
+                            self.navigate(p, dir, Mode::Made(Arc::new(path)));
+                        }
                     }
+                    Err(e) => self.fail(format!("できませんでした: {e}")),
                 }
-                Err(e) => self.fail(format!("できませんでした: {e}")),
-            },
+            }
             Reply::Picked(pick, path) => self.folder_picked(pick, path),
             Reply::Agent(id, event) => self.agent_event(id, event),
             Reply::AgentVersion(generation, version) => {
@@ -1850,7 +1852,6 @@ impl Controller {
             dir,
             kind,
             taken,
-            before: data.positions.clone(),
         });
         if let Some(ui) = self.ui.upgrade() {
             ui.set_name_title(title.into());
@@ -1883,18 +1884,16 @@ impl Controller {
             return;
         }
         let Naming {
-            pane,
-            dir,
-            kind,
-            before,
-            ..
+            pane, dir, kind, ..
         } = naming;
         if let NameKind::Rename(old) = &kind
             && old.file_name().is_some_and(|n| n == name.as_str())
         {
             return;
         }
-        std::thread::spawn(move || {
+        self.operations += 1;
+        let fallback_dir = dir.clone();
+        let worker = std::thread::Builder::new().spawn(move || {
             let target = dir.join(&name);
             let result = match kind {
                 NameKind::Rename(old) => shell::rename(&old, &name).map(|_| target),
@@ -1908,8 +1907,11 @@ impl Controller {
                     .map(|_| target)
                     .map_err(|e| e.to_string()),
             };
-            post(Reply::Made(pane, dir, before, result));
+            post(Reply::Made(pane, dir, result));
         });
+        if let Err(error) = worker {
+            self.handle(Reply::Made(pane, fallback_dir, Err(error.to_string())));
+        }
     }
     /// Refresh the drive buttons or pane rows from the same drive snapshot.
     fn set_drives(&mut self, drives: Arc<Vec<Drive>>) {

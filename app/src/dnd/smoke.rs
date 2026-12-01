@@ -41,6 +41,41 @@ impl IDropTarget_Impl for FailingTarget_Impl {
     }
 }
 
+fn drop_point(ui: &App, hwnd: HWND, pane: i32, in_name: bool) -> Result<POINTL, String> {
+    let scale = ui.window().scale_factor();
+    let y = 111.0;
+    let x = (2..(ui.window().size().width as f32 / scale) as i32)
+        .step_by(4)
+        .find(|&x| {
+            let hit = ui.invoke_hit_drop(x as f32, y);
+            hit.pane == pane && hit.in_name == in_name
+        })
+        .ok_or("no drop point in pane")?;
+    let mut point = POINT {
+        x: (x as f32 * scale) as i32,
+        y: (y * scale) as i32,
+    };
+    if !unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut point) }.as_bool() {
+        return Err("ClientToScreen failed".into());
+    }
+    Ok(POINTL {
+        x: point.x,
+        y: point.y,
+    })
+}
+
+pub(crate) fn destination_available(ui: &App, pane: i32) -> Result<bool, String> {
+    let hwnd = hwnd(ui).ok_or("no HWND")?;
+    let target = Target {
+        hwnd,
+        ui: ui.as_weak(),
+        state: RefCell::new(State::default()),
+    };
+    Ok(target
+        .destination(&drop_point(ui, hwnd, pane, false)?)
+        .is_some())
+}
+
 fn check_failed_hover(ui: &App, point: POINTL, data: &IDataObject) -> Result<(), String> {
     let hwnd = hwnd(ui).ok_or("no HWND")?;
     let left = Rc::new(Cell::new(0));
@@ -207,31 +242,11 @@ fn check_page_tail(
 /// A real drop while the other pane holds completed search results. The caller
 /// checks those results on the next smoke tick, after deferred refreshes can run.
 pub(crate) fn refresh(ui: &App, c: &Rc<RefCell<Controller>>, root: &Path) -> Result<(), String> {
-    use windows::Win32::{Graphics::Gdi::ClientToScreen, UI::Shell::BHID_DataObject};
+    use windows::Win32::UI::Shell::BHID_DataObject;
     if c.borrow().panes[0].found.is_none() {
         return Err("refresh test needs search results".into());
     }
     let hwnd = hwnd(ui).ok_or("no HWND")?;
-    let scale = ui.window().scale_factor();
-    let point_for = |pane, name| -> Result<POINTL, String> {
-        for x in (2..(ui.window().size().width as f32 / scale) as i32).step_by(4) {
-            let hit = ui.invoke_hit_drop(x as f32, 111.0);
-            if hit.pane == pane && hit.in_name == name {
-                let mut point = POINT {
-                    x: (x as f32 * scale) as i32,
-                    y: (111.0 * scale) as i32,
-                };
-                if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
-                    return Err("ClientToScreen failed".into());
-                }
-                return Ok(POINTL {
-                    x: point.x,
-                    y: point.y,
-                });
-            }
-        }
-        Err("no refresh-test point".into())
-    };
     let target: IDropTarget = Target {
         hwnd,
         ui: ui.as_weak(),
@@ -246,7 +261,7 @@ pub(crate) fn refresh(ui: &App, c: &Rc<RefCell<Controller>>, root: &Path) -> Res
     }
     .map_err(|e| e.to_string())?;
     // Search results reject a drop; this must not schedule any listing work.
-    let rejected = point_for(0, true)?;
+    let rejected = drop_point(ui, hwnd, 0, true)?;
     let mut effect = DROPEFFECT_COPY;
     unsafe {
         target
@@ -259,7 +274,7 @@ pub(crate) fn refresh(ui: &App, c: &Rc<RefCell<Controller>>, root: &Path) -> Res
     if effect != DROPEFFECT_NONE {
         return Err("search pane accepted a drop".into());
     }
-    let accepted = point_for(1, false)?;
+    let accepted = drop_point(ui, hwnd, 1, false)?;
     let destination = c.borrow().data(1).dir.clone();
     if !std::fs::canonicalize(&destination).is_ok_and(|dir| dir.starts_with(root)) {
         return Err("refresh test escaped its fixture".into());
