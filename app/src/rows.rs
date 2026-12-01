@@ -30,6 +30,25 @@ pub struct Snapshot {
     pub unfiltered: Option<Arc<Vec<Entry>>>,
 }
 impl Snapshot {
+    pub fn with_filter(
+        dir: PathBuf,
+        rows: Vec<Entry>,
+        volume: Option<Arc<listing::Volume>>,
+        filter: Option<&listing::Pattern>,
+    ) -> Self {
+        let Some(filter) = filter else {
+            return Self::new(dir, rows, volume);
+        };
+        let shown = rows
+            .iter()
+            .filter(|e| filter.matches_entry(e))
+            .cloned()
+            .collect();
+        let mut snapshot = Self::new(dir, shown, volume);
+        snapshot.unfiltered = Some(Arc::new(rows));
+        snapshot
+    }
+
     pub fn new(dir: PathBuf, rows: Vec<Entry>, volume: Option<Arc<listing::Volume>>) -> Self {
         let positions = Arc::new(
             rows.iter()

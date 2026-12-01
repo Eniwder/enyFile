@@ -298,9 +298,11 @@ impl Controller {
             pending: 0,
             unreadable: 0,
         });
-        // Both sides by name, so the rows line up; the reply of the sort compares.
+        // Reuse each pane's full listing and show both sides by name.
         for p in panes {
-            if (self.panes[p].column, self.panes[p].descending) != (0, false) {
+            if (self.panes[p].column, self.panes[p].descending) != (0, false)
+                || self.panes[p].filter.is_some()
+            {
                 self.panes[p].column = 0;
                 self.panes[p].descending = false;
                 self.rearrange(p);
@@ -492,11 +494,11 @@ impl Controller {
         self.cancel_compare_refresh();
         let Some(c) = self.compare.take() else { return };
         drop(c.checking);
-        for (s, &p) in c.panes.iter().enumerate() {
+        for (s, (p, base)) in c.panes.into_iter().zip(c.base).enumerate() {
             let model = &self.panes[p].model;
             *model.compare.borrow_mut() = None;
             if keep != Some(p) {
-                self.restore_comparison_listing(p, c.base[s].clone());
+                self.restore_comparison_listing(p, base);
             }
             let pane = &mut self.panes[p];
             let order_changed = (pane.column, pane.descending) != c.sort[s];
@@ -516,7 +518,8 @@ impl Controller {
     }
 
     fn restore_comparison_listing(&self, p: usize, base: Arc<Snapshot>) {
-        let model = &self.panes[p].model;
+        let pane = &self.panes[p];
+        let model = &pane.model;
         let current = (model.special.get().is_none())
             .then(|| {
                 model
@@ -526,6 +529,25 @@ impl Controller {
                     .and_then(|i| model.data.borrow().rows.get(i).map(|e| e.path.clone()))
             })
             .flatten();
+        let base = if let Some((_, filter)) = &pane.filter
+            && base.unfiltered.is_none()
+        {
+            let base = Arc::unwrap_or_clone(base);
+            let mut filtered =
+                Snapshot::with_filter(base.dir, base.rows, base.volume, Some(filter));
+            filtered.incomplete = base.incomplete;
+            let mut selection = model.selection.borrow_mut();
+            *selection = Selection::only(
+                filtered
+                    .rows
+                    .iter()
+                    .filter(|e| selection.contains(&e.path))
+                    .map(|e| e.path.clone()),
+            );
+            Arc::new(filtered)
+        } else {
+            base
+        };
         {
             let mut selection = model.selection.borrow_mut();
             selection.current = current

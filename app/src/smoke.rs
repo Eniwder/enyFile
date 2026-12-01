@@ -2208,9 +2208,61 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                 111 => {
                     if !idle(&c) { return Ok(false); }
                     expect(c.borrow().panes[0].found.is_none() && c.borrow().data(0).dir == root.join("refresh-left") && root.join("rename-search/moved.txt").is_file(), "late rename leaves navigation to another folder intact")?;
-                    s.pass("late rename never reopens a closed search or interrupts navigation");
+                    let mut c = c.borrow_mut();
+                    c.navigate(1, root.join("refresh-right"), Mode::New(None));
+                    c.panes[0].column = 0;
+                    c.panes[0].descending = false;
+                    c.set_filter(0, "left.txt");
                 }
                 112 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(names(&c, 0) == ["left.txt"], "only the left pane starts filtered")?;
+                    let mut c = c.borrow_mut();
+                    c.active(1);
+                    c.active(0);
+                    c.toggle_compare();
+                }
+                113 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(compared(&c, 0).contains(&"common.txt".into()) && compared(&c, 1).contains(&"common.txt".into()), "comparison includes the item hidden by the left filter")?;
+                    c.borrow_mut().end_compare(None);
+                }
+                114 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(names(&c, 0) == ["left.txt"] && ui.get_p0_info().filter == "left.txt", "comparison restores the left filter with unchanged sort order")?;
+                    c.borrow_mut().set_filter(1, "common.txt");
+                }
+                115 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(names(&c, 1) == ["common.txt"], "the right pane starts with a different filter")?;
+                    c.borrow_mut().toggle_compare();
+                }
+                116 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(compared(&c, 0).contains(&"common.txt".into()) && compared(&c, 1).contains(&"fresh.txt".into()), "comparison ignores both distinct filters")?;
+                    let mut c = c.borrow_mut();
+                    c.panes[0].watch = None;
+                    let dir = c.data(0).dir.clone();
+                    std::fs::write(dir.join("auto.txt"), "automatic refresh").map_err(|e| e.to_string())?;
+                    c.handle(Reply::Changed(0, dir));
+                }
+                117 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(compared(&c, 0).contains(&"auto.txt".into()), "automatic comparison refresh ignores the filter")?;
+                    fkey(&ui, 0, slint::platform::Key::F5);
+                }
+                118 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(compared(&c, 0).contains(&"auto.txt".into()) && compared(&c, 1).contains(&"fresh.txt".into()), "F5 still ignores both filters")?;
+                    c.borrow_mut().end_compare(None);
+                }
+                119 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(names(&c, 0) == ["left.txt"] && names(&c, 1) == ["common.txt"], "both filters are restored after F5")?;
+                    s.pass("comparison ignores one or both filters on entry, watch refresh, and F5, and restores them on exit");
+                    s.pass("late rename never reopens a closed search or interrupts navigation");
+                }
+                120 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

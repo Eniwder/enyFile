@@ -252,6 +252,9 @@ impl Controller {
     }
     /// Sets the filter of pane `p` without a message; the same text again keeps the rows.
     fn apply_filter(&mut self, p: usize, text: &str) {
+        if self.compare_side(p).is_some() {
+            return;
+        }
         let filter = listing::Pattern::new(text).map(|f| (text.trim().to_string(), f));
         if filter.as_ref().map(|(text, _)| text)
             == self.panes[p].filter.as_ref().map(|(text, _)| text)

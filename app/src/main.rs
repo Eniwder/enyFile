@@ -302,19 +302,9 @@ impl Worker {
                 };
                 let result = result.map(|(dir, mut rows, volume, incomplete)| {
                     listing::sort(&mut rows, job.column, job.descending);
-                    let (shown, unfiltered) = match &job.filter {
-                        Some(filter) => (
-                            rows.iter()
-                                .filter(|e| filter.matches_entry(e))
-                                .cloned()
-                                .collect(),
-                            Some(Arc::new(rows)),
-                        ),
-                        None => (rows, None),
-                    };
-                    let mut snapshot = Snapshot::new(dir, shown, volume);
+                    let mut snapshot =
+                        Snapshot::with_filter(dir, rows, volume, job.filter.as_ref());
                     snapshot.incomplete = incomplete;
-                    snapshot.unfiltered = unfiltered;
                     Arc::new(snapshot)
                 });
                 // Kind icons the Shell failed to give (it can be busy): asked again below.
@@ -973,6 +963,7 @@ impl Controller {
             filter: self.panes[p]
                 .filter
                 .as_ref()
+                .filter(|_| self.compare_side(p).is_none())
                 .map_or(String::new(), |(text, _)| text.clone())
                 .into(),
             search: self.panes[p]
@@ -1053,12 +1044,8 @@ impl Controller {
     ) {
         let automatic = source.is_none() && matches!(mode, Mode::Automatic);
         let show_hidden = self.config.show_hidden[p];
+        let filter = self.listing_filter(p, &mode).cloned();
         let pane = &mut self.panes[p];
-        // Opening a folder drops the filter (see `complete`); refreshes keep it.
-        let filter = match mode {
-            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_) => None,
-            _ => pane.filter.as_ref().map(|(_, f)| f.clone()),
-        };
         pane.generation += 1;
         pane.pending = Some(mode);
         pane.pending_order = (pane.column, pane.descending);
@@ -1076,6 +1063,17 @@ impl Controller {
         });
         self.busy(p, true);
         self.arm_listing_timeout(p, LISTING_TIMEOUT);
+    }
+    fn listing_filter(&self, p: usize, mode: &Mode) -> Option<&listing::Pattern> {
+        if self.compare_side(p).is_some()
+            || matches!(
+                mode,
+                Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_)
+            )
+        {
+            return None;
+        }
+        self.panes[p].filter.as_ref().map(|(_, filter)| filter)
     }
     fn typed_path(&mut self, p: usize, text: String) {
         self.active(p);
@@ -1448,10 +1446,12 @@ impl Controller {
         }
         let mode = self.panes[p].pending.take().unwrap_or(Mode::Refresh);
         let pane = &self.panes[p];
-        if pane.pending_order != (pane.column, pane.descending)
-            && let Ok(data) = &result
+        if let Ok(data) = &result
+            && (pane.pending_order != (pane.column, pane.descending)
+                || (self.listing_filter(p, &mode).is_some() && data.unfiltered.is_none()))
         {
-            // Keep the original action and its selection rules. Only redo the sort.
+            // A comparison may have ended while this listing was in flight.
+            // Apply the restored sort and filter while keeping the original action.
             self.submit_listing(p, data.dir.clone(), Some(data.clone()), mode);
             return;
         }
