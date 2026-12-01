@@ -977,7 +977,7 @@ pub fn transfer(
         .collect();
     match paste_ops(plan, &sources, &direct, destinations) {
         Ok((false, false)) => Ok(Transferred {
-            kept: delete_aside(&aside),
+            kept: delete_aside(&aside, &plan.replacements),
             ..Default::default()
         }),
         Ok((aborted, missed)) => Ok(Transferred {
@@ -1172,23 +1172,37 @@ fn restore(aside: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
     kept
 }
 /// Returns what could not be deleted.
-fn delete_aside(aside: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+fn delete_aside(
+    aside: &[(PathBuf, PathBuf)],
+    replacements: &[crate::paste::Replacement],
+) -> Vec<PathBuf> {
     if aside.is_empty() {
         return Vec::new();
     }
-    let deleted = operation(FOF_NOCONFIRMATION).and_then(|op| {
-        for (_, temp) in aside {
-            unsafe { op.DeleteItem(&item(temp)?, None) }.map_err(|e| e.to_string())?;
+    let _ = operation(FOF_NOCONFIRMATION).and_then(|op| {
+        for ((_, temp), replacement) in aside.iter().zip(replacements) {
+            if crate::pathid::ident(temp) != Some(replacement.id) {
+                continue;
+            }
+            if exceeds_shell(temp, temp, 0, 0).unwrap_or(false) {
+                // This tree has already been replaced. Use the long-path-aware filesystem
+                // operation for its old name. remove_dir_all does not traverse junctions.
+                let _ = std::fs::remove_dir_all(verbatim(temp));
+                continue;
+            }
+            if let Ok(item) = item(temp) {
+                let _ = unsafe { op.DeleteItem(&item, None) };
+            }
         }
         finish(&op)
     });
-    if deleted == Ok(false) {
-        return Vec::new();
-    }
     aside
         .iter()
         .map(|(_, temp)| temp.clone())
-        .filter(|temp| std::fs::symlink_metadata(temp).is_ok())
+        .filter(|temp| {
+            !std::fs::symlink_metadata(temp)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
         .collect()
 }
 /// The copies and moves themselves: whether aborted, and whether any item was left out.
@@ -1270,7 +1284,7 @@ pub fn duplicate(
     paths: &[PathBuf],
     destination: &Path,
     destinations: &PasteDestinations,
-) -> Result<bool, String> {
+) -> Result<(bool, bool), String> {
     // The Shell picks the localized collision suffix and may add a number.
     const COLLISION_ROOM: usize = 16;
     os_path(destination)?;
@@ -1291,16 +1305,15 @@ pub fn duplicate(
         FOF_ALLOWUNDO.0 | FOF_RENAMEONCOLLISION.0,
     ))?;
     let target = item(destination)?;
-    let sink = paste_sink(destinations);
+    let (sink, missed) = paste_sink(destinations);
     unsafe {
-        // The transfer can proceed even if the Shell cannot provide selection results.
-        let _ = op.Advise(&sink);
+        op.Advise(&sink).map_err(|e| e.to_string())?;
         for path in paths {
             op.CopyItem(&item(path)?, &target, PCWSTR::null(), None)
                 .map_err(|e| e.to_string())?;
         }
     }
-    finish(&op)
+    Ok((finish(&op)?, missed.load(Ordering::Relaxed)))
 }
 /// After moving cut items: tell the source (delete-on-paste protocol) and clear the clipboard
 /// so a second paste cannot refer to files that are gone. Skipped if the clipboard changed.
@@ -1344,7 +1357,7 @@ pub fn paste_shell_items(
     destination: &Path,
     clip: &Clip,
     destinations: &PasteDestinations,
-) -> Result<bool, String> {
+) -> Result<(bool, bool), String> {
     let data = clip
         .data
         .as_ref()
@@ -1352,8 +1365,8 @@ pub fn paste_shell_items(
     unsafe {
         let op = operation(FOF_ALLOWUNDO)?;
         let target = item(destination)?;
-        let sink = paste_sink(destinations);
-        let _ = op.Advise(&sink);
+        let (sink, missed) = paste_sink(destinations);
+        op.Advise(&sink).map_err(|e| e.to_string())?;
         // Retain the data object acquired with the effect, rather than rereading
         // a different clipboard here with a stale COPY/MOVE decision.
         let items: windows::core::IUnknown = data.cast().map_err(|e| e.to_string())?;
@@ -1363,16 +1376,19 @@ pub fn paste_shell_items(
             op.CopyItems(&items, &target)
         }
         .map_err(|e| e.to_string())?;
-        finish(&op)
+        Ok((finish(&op)?, missed.load(Ordering::Relaxed)))
     }
 }
 
-fn paste_sink(destinations: &PasteDestinations) -> IFileOperationProgressSink {
-    OperationProgress {
+fn paste_sink(destinations: &PasteDestinations) -> (IFileOperationProgressSink, Arc<AtomicBool>) {
+    let missed = Arc::new(AtomicBool::new(false));
+    let sink = OperationProgress {
+        missed: missed.clone(),
         destinations: Some(destinations.clone()),
         ..Default::default()
     }
-    .into()
+    .into();
+    (sink, missed)
 }
 
 /// F2 rename through the Shell (undoable from Explorer like any Shell rename).
@@ -1450,7 +1466,9 @@ fn delete_inner(
         selected: paths.iter().map(|path| shell_path(path)).collect(),
         watch: delete_diagnostics::Watch::start(),
     };
+    let missed = Arc::new(AtomicBool::new(false));
     let sink: IFileOperationProgressSink = OperationProgress {
+        missed: missed.clone(),
         deleting: Some(progress),
         ..Default::default()
     }
@@ -1462,7 +1480,7 @@ fn delete_inner(
                 .map_err(|e| e.to_string())?;
         }
     }
-    finish(&op)
+    Ok(finish(&op)? || missed.load(Ordering::Relaxed))
 }
 
 /// Starts in the file's own folder, as from Explorer: without it a .bat or .exe would run in
@@ -2704,7 +2722,10 @@ mod tests {
         let root = tree("duplicate-destination", &["original.txt"]);
         let _ole = Apartment::new().unwrap();
         let destinations = PasteDestinations::new(&root);
-        assert!(!duplicate(&[root.join("original.txt")], &root, &destinations).unwrap());
+        assert_eq!(
+            duplicate(&[root.join("original.txt")], &root, &destinations).unwrap(),
+            (false, false)
+        );
         let copied: HashSet<_> = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

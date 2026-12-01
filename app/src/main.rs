@@ -1278,7 +1278,8 @@ impl Controller {
                 match result {
                     Ok(outcome) => {
                         let verb = if outcome.moved { "移動" } else { "コピー" };
-                        let failed = outcome.missed || outcome.inside > 0;
+                        let failed =
+                            outcome.missed || outcome.inside > 0 || !outcome.kept.is_empty();
                         let message = if outcome.cancelled {
                             "貼り付けを取り消しました".to_string()
                         } else if outcome.aborted {
@@ -2678,9 +2679,10 @@ fn run_paste(
 ) -> Result<PasteOutcome, String> {
     let clip = shell::read_clip()?;
     let moved = clip.moved;
-    let done = |aborted| PasteOutcome {
+    let done = |(aborted, missed)| PasteOutcome {
         moved,
         aborted,
+        missed,
         ..Default::default()
     };
     if clip.paths.is_none() {

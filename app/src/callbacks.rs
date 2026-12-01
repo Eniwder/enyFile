@@ -344,14 +344,18 @@ pub(super) fn register_input_and_close(ui: &App, controller: &Rc<RefCell<Control
     {
         let c = controller.clone();
         ui.window().on_close_requested(move || {
-            if let Ok(mut c) = c.try_borrow_mut() {
-                // A hash in progress stops reading the file.
-                c.close_props();
-                c.remember_window();
-                // The folders last shown on each drive change all the time; written once here.
-                if let Err(e) = c.save_config() {
-                    c.fail(format!("設定を保存できません: {e}"));
-                }
+            let Ok(mut c) = c.try_borrow_mut() else {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            };
+            if c.operations != 0 {
+                c.message("ファイル操作が完了してからウィンドウを閉じてください");
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            // A hash in progress stops reading the file.
+            c.close_props();
+            c.remember_window();
+            if let Err(e) = c.save_config() {
+                c.fail(format!("設定を保存できません: {e}"));
             }
             let _ = slint::quit_event_loop();
             slint::CloseRequestResponse::HideWindow
