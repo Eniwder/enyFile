@@ -11,7 +11,9 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
+    time::Duration,
 };
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE},
@@ -189,6 +191,14 @@ impl Job {
             Ok(job)
         }
     }
+
+    fn for_child(child: &std::process::Child) -> Result<Self, String> {
+        let job = Self::new()?;
+        // Assign the suspended process before it can start any descendants.
+        unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }
+            .map_err(|e| e.to_string())?;
+        Ok(job)
+    }
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -229,26 +239,56 @@ pub fn locate(configured: Option<&Path>) -> Result<PathBuf, String> {
 /// It tells which CLI a change in its events or options came with.
 pub fn version(configured: Option<&Path>) -> Result<String, String> {
     let program = locate(configured)?;
-    let mut child = Command::new(&program)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let output = read_limited(child.stdout.take().unwrap(), STDERR_BYTES);
-    if output.is_err() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-    let output = output.map_err(|e| e.to_string())?;
+    let output = version_output(
+        Command::new(program).arg("--version"),
+        Duration::from_secs(30),
+    )?;
     let text = String::from_utf8_lossy(&output);
     text.lines()
         .next()
         .and_then(|line| line.split_whitespace().last())
         .map(str::to_string)
         .ok_or_else(|| "バージョンを読めません".into())
+}
+
+fn version_output(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let result = Job::for_child(&child).and_then(|job| {
+        std::thread::scope(|scope| {
+            resume_child(child.id()).map_err(|e| e.to_string())?;
+            let (send, receive) = mpsc::sync_channel(1);
+            let child = &mut child;
+            let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let output = read_limited(child.stdout.take().unwrap(), STDERR_BYTES);
+                let result = output.and_then(|output| child.wait().map(|_| output));
+                let _ = send.send(result);
+            });
+            let result = reader.map_err(|e| e.to_string()).and_then(|_| {
+                receive.recv_timeout(timeout).map_err(|e| match e {
+                    mpsc::RecvTimeoutError::Timeout => {
+                        "バージョン照会がタイムアウトしました".to_owned()
+                    }
+                    mpsc::RecvTimeoutError::Disconnected => {
+                        "バージョン照会の結果を取得できません".to_owned()
+                    }
+                })
+            });
+            // Closing the job also terminates descendants holding the pipe, before scope joins.
+            drop(job);
+            result?.map_err(|e| e.to_string())
+        })
+    });
+    if result.is_err() {
+        let _ = child.kill(); // Also handles failure to assign the suspended process.
+    }
+    let _ = child.wait();
+    result
 }
 
 /// Runs the request on its own thread; `sink` gets the events and finally `Finished`.
@@ -401,13 +441,7 @@ fn execute(request: &Request, shared: &Shared, sink: &dyn Fn(Event) -> bool) -> 
         Ok(child) => child,
         Err(e) => return Outcome::Failed(format!("{} を起動できません: {e}", program.display())),
     };
-    // Assign the suspended process before it can start any descendants.
-    let job = Job::new().and_then(|job| unsafe {
-        AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle()))
-            .map_err(|e| e.to_string())?;
-        Ok(job)
-    });
-    let job = match job {
+    let job = match Job::for_child(&child) {
         Ok(job) => job,
         Err(e) => {
             let _ = child.kill();
@@ -586,9 +620,21 @@ pub fn memory_diff(old: &str, new: &str) -> Vec<(i32, String)> {
     if old.lines().eq(new.lines()) {
         return Vec::new();
     }
-    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (a, b) = (
+        &old[prefix..old.len() - suffix],
+        &new[prefix..new.len() - suffix],
+    );
     let (n, m) = (a.len(), b.len());
     let mut ops: Vec<(i32, &str)> = Vec::new();
+    ops.extend(old[..prefix].iter().map(|line| (0, *line)));
     if n * m > 4_000_000 {
         // Too large to match up: all of it out, all of it in.
         ops.extend(a.iter().map(|l| (2, *l)).chain(b.iter().map(|l| (1, *l))));
@@ -619,6 +665,7 @@ pub fn memory_diff(old: &str, new: &str) -> Vec<(i32, String)> {
             }
         }
     }
+    ops.extend(old[old.len() - suffix..].iter().map(|line| (0, *line)));
     let near = |k: usize| {
         ops[k.saturating_sub(1)..(k + 2).min(ops.len())]
             .iter()
@@ -956,6 +1003,74 @@ mod codex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_probe_bounds_output_and_reaps_a_descendant_holding_stdout() {
+        const CASE: &str = "ENYFILE_TEST_VERSION_PROBE";
+        const MARKER: &str = "ENYFILE_TEST_VERSION_MARKER";
+        let executable = std::env::current_exe().unwrap();
+        let fixture = || {
+            let mut command = Command::new(&executable);
+            command.args([
+                "--exact",
+                "agent::tests::version_probe_bounds_output_and_reaps_a_descendant_holding_stdout",
+                "--nocapture",
+            ]);
+            command
+        };
+        match std::env::var(CASE).as_deref() {
+            Ok("normal") => {
+                println!("codex-cli 1.2.3");
+                std::process::exit(0);
+            }
+            Ok("oversized") => {
+                println!("{}", "x".repeat(STDERR_BYTES + 1));
+                std::process::exit(0);
+            }
+            Ok("parent") => {
+                let descendant = fixture()
+                    .env(CASE, "descendant")
+                    .stdout(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                std::fs::write(
+                    std::env::var_os(MARKER).unwrap(),
+                    descendant.id().to_string(),
+                )
+                .unwrap();
+                // Exit while the descendant retains the inherited stdout handle.
+                std::process::exit(0);
+            }
+            Ok("descendant") => std::thread::sleep(Duration::from_secs(30)),
+            _ => {
+                let timeout = Duration::from_secs(2);
+                let output = version_output(fixture().env(CASE, "normal"), timeout).unwrap();
+                assert!(
+                    String::from_utf8(output)
+                        .unwrap()
+                        .contains("codex-cli 1.2.3")
+                );
+                assert!(
+                    version_output(fixture().env(CASE, "oversized"), timeout)
+                        .unwrap_err()
+                        .contains("上限")
+                );
+                let marker = std::env::temp_dir()
+                    .join(format!("enyfile-version-probe-{}", std::process::id()));
+                let started = std::time::Instant::now();
+                let result =
+                    version_output(fixture().env(CASE, "parent").env(MARKER, &marker), timeout);
+                let descendant = std::fs::read_to_string(&marker);
+                let _ = std::fs::remove_file(marker);
+                assert!(
+                    descendant.is_ok(),
+                    "the fixture did not spawn its descendant"
+                );
+                assert!(result.unwrap_err().contains("タイムアウト"));
+                assert!(started.elapsed() < Duration::from_secs(10));
+            }
+        }
+    }
     #[test]
     fn stderr_is_drained_but_only_a_byte_and_line_tail_is_kept() {
         let mut input = std::io::Cursor::new(vec![b'x'; STDERR_BYTES * 20]);
@@ -1360,21 +1475,76 @@ mod tests {
         assert!(memory_diff(&old, &new).is_empty());
         new.truncate(new.len() - 2);
         assert!(memory_diff(&old, &new).is_empty());
+    }
 
-        new.push('!');
-        let diff = memory_diff(&old, &new);
+    #[test]
+    fn large_memory_keeps_small_changes_and_context() {
+        let common = "繰り返し\n".repeat(2_001);
+        let old = format!("{common}旧\n{common}");
+        for (before, after, expected) in [
+            (
+                &old,
+                format!("{old}追記\n"),
+                vec![(3, ""), (0, "繰り返し"), (1, "追記")],
+            ),
+            (
+                &old,
+                format!("先頭\n{old}"),
+                vec![(1, "先頭"), (0, "繰り返し"), (3, "")],
+            ),
+            (
+                &old,
+                format!("{common}新\n{common}"),
+                vec![
+                    (3, ""),
+                    (0, "繰り返し"),
+                    (2, "旧"),
+                    (1, "新"),
+                    (0, "繰り返し"),
+                    (3, ""),
+                ],
+            ),
+            (
+                &old,
+                format!("{common}{common}"),
+                vec![
+                    (3, ""),
+                    (0, "繰り返し"),
+                    (2, "旧"),
+                    (0, "繰り返し"),
+                    (3, ""),
+                ],
+            ),
+            (
+                &common,
+                "繰り返し\n".repeat(2_000),
+                vec![(3, ""), (0, "繰り返し"), (2, "繰り返し")],
+            ),
+        ] {
+            assert_eq!(
+                memory_diff(before, &after),
+                expected
+                    .into_iter()
+                    .map(|(kind, line)| (kind, line.to_owned()))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn large_unmatched_memory_still_uses_the_fallback() {
+        let diff = memory_diff(&"旧\n".repeat(2_001), &"新\n".repeat(2_001));
         assert_eq!(diff.len(), 4_002);
         assert!(
             diff[..2_001]
                 .iter()
-                .all(|(kind, line)| *kind == 2 && line == "メモ")
+                .all(|(kind, line)| *kind == 2 && line == "旧")
         );
         assert!(
-            diff[2_001..4_001]
+            diff[2_001..]
                 .iter()
-                .all(|(kind, line)| *kind == 1 && line == "メモ")
+                .all(|(kind, line)| *kind == 1 && line == "新")
         );
-        assert_eq!(diff.last(), Some(&(1, "メモ!".into())));
     }
     #[test]
     fn events() {

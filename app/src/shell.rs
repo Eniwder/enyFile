@@ -236,7 +236,7 @@ fn wide(path: &Path) -> Result<Vec<u16>, String> {
 /// The `\\?\` form, for Win32 calls on paths that may exceed MAX_PATH (the manifest's
 /// long-path awareness only counts where the system enables it). A plain path is normalized
 /// first, as Win32 would.
-fn verbatim(path: &Path) -> PathBuf {
+pub(super) fn verbatim(path: &Path) -> PathBuf {
     let text: Vec<u16> = path.as_os_str().encode_wide().collect();
     if text.starts_with(&r"\\?\".encode_utf16().collect::<Vec<_>>()) {
         return path.to_path_buf();

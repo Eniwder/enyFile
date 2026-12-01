@@ -13,7 +13,15 @@ use crate::{agent, theme};
 use serde_json::{Value, json};
 use std::{
     fs, io,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
+};
+use windows::{
+    Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
+        Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
+    },
+    core::PCWSTR,
 };
 
 pub const PLACES: [&str; 5] = ["desktop", "documents", "pictures", "videos", "music"];
@@ -144,6 +152,45 @@ fn lock_settings(file: &Path) -> io::Result<fs::File> {
     Ok(lock)
 }
 
+fn set_aside_broken(file: &Path, stamp: &str) -> io::Result<PathBuf> {
+    let wide = |path: &Path| {
+        crate::shell::verbatim(path)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let from = wide(file);
+    let base = format!("json.broken-{stamp}");
+    for n in 1..=100 {
+        let aside = if n == 1 {
+            file.with_extension(&base)
+        } else {
+            file.with_extension(format!("{base}-{n}"))
+        };
+        let to = wide(&aside);
+        // Both buffers are terminated and remain alive for the call. Flags 0 forbids replacement.
+        match unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVE_FILE_FLAGS(0),
+            )
+        } {
+            Ok(()) => return Ok(aside),
+            Err(e)
+                if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
+                    .iter()
+                    .any(|c| e.code() == c.to_hresult()) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "設定ファイルの退避先を確保できません",
+    ))
+}
+
 fn parse_settings(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
@@ -204,32 +251,35 @@ impl Config {
     /// overwrites what the user may want back; one that cannot be read at all (locked, no
     /// access) is never overwritten in this session. `notice` says what happened.
     pub fn load(file: PathBuf) -> Self {
+        Self::load_with_stamp(file, || {
+            jiff::ZonedDateTime::now()
+                .strftime("%Y%m%d-%H%M%S")
+                .to_string()
+        })
+    }
+
+    fn load_with_stamp(file: PathBuf, stamp: impl FnOnce() -> String) -> Self {
         let lock = lock_settings(&file);
         let (raw, notice, blocked) = match fs::read(&file) {
             Ok(bytes) => match parse_settings(&bytes) {
                 Ok(raw) if raw.is_object() => (raw, None, false),
-                _ => {
-                    let now = jiff::ZonedDateTime::now();
-                    let stamp = now.strftime("%Y%m%d-%H%M%S");
-                    let aside = file.with_extension(format!("json.broken-{stamp}"));
-                    match lock.and_then(|_lock| fs::rename(&file, &aside)) {
-                        Ok(()) => (
-                            json!({}),
-                            Some(format!(
-                                "設定ファイルが壊れていたため {} に退避し、既定の設定で起動しました",
-                                aside.display()
-                            )),
-                            false,
-                        ),
-                        Err(e) => (
-                            json!({}),
-                            Some(format!(
-                                "設定ファイルが壊れていて退避もできないため（{e}）、この起動中は設定を保存しません"
-                            )),
-                            true,
-                        ),
-                    }
-                }
+                _ => match lock.and_then(|_lock| set_aside_broken(&file, &stamp())) {
+                    Ok(aside) => (
+                        json!({}),
+                        Some(format!(
+                            "設定ファイルが壊れていたため {} に退避し、既定の設定で起動しました",
+                            aside.display()
+                        )),
+                        false,
+                    ),
+                    Err(e) => (
+                        json!({}),
+                        Some(format!(
+                            "設定ファイルが壊れていて退避もできないため（{e}）、この起動中は設定を保存しません"
+                        )),
+                        true,
+                    ),
+                },
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (json!({}), None, false),
             Err(e) => (
@@ -704,6 +754,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn broken_files_with_the_same_timestamp_are_both_preserved() {
+        let dir =
+            std::env::temp_dir().join(format!("enyfile-broken-collision-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let stamp = "20261201-010203";
+        for contents in [b"{broken first".as_slice(), b"{broken second"] {
+            fs::write(&file, contents).unwrap();
+            let config = Config::load_with_stamp(file.clone(), || stamp.into());
+            assert!(!config.blocked, "{:?}", config.notice);
+            assert!(!file.exists());
+        }
+        assert_eq!(
+            fs::read(file.with_extension(format!("json.broken-{stamp}"))).unwrap(),
+            b"{broken first"
+        );
+        assert_eq!(
+            fs::read(file.with_extension(format!("json.broken-{stamp}-2"))).unwrap(),
+            b"{broken second"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn broken_file_is_set_aside_not_overwritten() {
         let dir = std::env::temp_dir().join(format!("enyfile-broken-{}", std::process::id()));
