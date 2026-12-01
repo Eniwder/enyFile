@@ -1,7 +1,11 @@
 use super::{CONTROLLER, Controller, Mode, Reply, Saved, finder, listing, post};
 use crate::listing::{Entry, Selection};
 use crate::rows::{Snapshot, Special};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 /// Typing in the recursive search bar: the query runs once the keys pause this long.
 const TYPING: Duration = Duration::from_millis(120);
@@ -339,17 +343,19 @@ impl Controller {
         self.query(p, text);
     }
 
-    /// A mutation invalidates the walk for this root even after the query changes.
-    pub(super) fn invalidate_search(&mut self, p: usize, root: &std::path::Path) {
+    /// A changed folder affects a walk rooted there or a walk that supplied the
+    /// mutated result, including results reached by following links.
+    pub(super) fn invalidate_search(&mut self, p: usize, dir: &Path, indexed_root: Option<&Path>) {
+        let affected = |root: &Path| root == dir || indexed_root == Some(root);
         let pane = &mut self.panes[p];
         if pane
             .finder
             .as_ref()
-            .is_some_and(|session| session.root == root)
+            .is_some_and(|session| affected(&session.root))
         {
             pane.finder = None;
         }
-        if let Some(found) = pane.found.as_ref().filter(|found| found.root == root) {
+        if let Some(found) = pane.found.as_ref().filter(|found| affected(&found.root)) {
             let text = found.text.clone();
             self.search_tree(p, &text);
         }

@@ -9,6 +9,11 @@ use std::{
 
 thread_local! {
     static FAIL_FILE_WORKER_START: Cell<bool> = const { Cell::new(false) };
+    static NAMING_GATE: Cell<Option<mpsc::Receiver<()>>> = const { Cell::new(None) };
+}
+
+pub(super) fn take_naming_gate() -> Option<mpsc::Receiver<()>> {
+    NAMING_GATE.take()
 }
 
 pub(super) fn file_worker_start() -> std::io::Result<()> {
@@ -102,8 +107,13 @@ fn check_naming_in_progress(ui: &App, c: &Rc<RefCell<Controller>>) -> Result<(),
 
 /// The recursive search of pane 0 for `text` is answered and its results are sorted in.
 fn searched(c: &Rc<RefCell<Controller>>, text: &str) -> bool {
-    idle(c)
-        && c.borrow().panes[0].found.as_ref().is_some_and(|f| {
+    idle(c) && search_answered(&c.borrow(), text)
+}
+
+fn search_answered(c: &Controller, text: &str) -> bool {
+    let pane = &c.panes[0];
+    pane.pending.is_none()
+        && pane.found.as_ref().is_some_and(|f| {
             f.text == text
                 && !f.running
                 && f.finished.is_none()
@@ -123,10 +133,10 @@ fn found(c: &Rc<RefCell<Controller>>) -> Vec<String> {
     found.sort();
     found
 }
-fn rename_found(ui: &App, c: &Rc<RefCell<Controller>>, old: &str, new: &str) -> Result<(), String> {
+fn rename_item(ui: &App, c: &Rc<RefCell<Controller>>, old: &str, new: &str) -> Result<(), String> {
     click(ui, 0, index(c, 0, old)?, false);
     fkey(ui, 0, slint::platform::Key::F2);
-    expect(ui.get_name_open(), "F2 opens rename from a search result")?;
+    expect(ui.get_name_open(), "F2 opens rename")?;
     ui.invoke_name_done(true, new.into());
     Ok(())
 }
@@ -233,6 +243,7 @@ fn clip() -> Result<(Vec<String>, u32), String> {
 }
 
 struct State {
+    naming_gate: Option<mpsc::Sender<()>>,
     drop_check: Rc<RefCell<Option<Result<(), String>>>>,
     drop_refresh_checked: bool,
     step: usize,
@@ -322,6 +333,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
     let timer = slint::Timer::default();
     let started = Instant::now();
     let state = RefCell::new(State {
+        naming_gate: None,
         step: if std::env::var_os("ENYFILE_SMOKE_REFRESH_ONLY").is_some() {
             96
         } else {
@@ -349,6 +361,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
         filled: None,
     });
     let finish = move |state: &mut State, error: Option<String>| {
+        state.naming_gate = None;
         if let Some(mut probe) = state.probe.take() {
             let _ = probe.kill();
         }
@@ -2167,18 +2180,18 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                 104..=107 => {
                     if !searched(&c, "match*") { return Ok(false); }
                     match s.step {
-                        104 => rename_found(&ui, &c, "match-old.txt", "match-new.txt")?,
+                        104 => rename_item(&ui, &c, "match-old.txt", "match-new.txt")?,
                         105 => {
                             expect(found(&c).contains(&"match-new.txt".into()) && !found(&c).contains(&"match-old.txt".into()), "a renamed match replaces the old search row")?;
-                            rename_found(&ui, &c, "match-away.txt", "away.txt")?;
+                            rename_item(&ui, &c, "match-away.txt", "away.txt")?;
                         }
                         106 => {
                             expect(!found(&c).contains(&"match-away.txt".into()) && !found(&c).contains(&"away.txt".into()), "a renamed non-match disappears")?;
-                            rename_found(&ui, &c, "match-dir", "renamed-dir")?;
+                            rename_item(&ui, &c, "match-dir", "renamed-dir")?;
                         }
                         _ => {
                             expect(found(&c).contains(&"renamed-dir\\match-child.txt".into()) && !found(&c).iter().any(|name| name.starts_with("match-dir\\")), "renaming a folder updates descendant paths")?;
-                            rename_found(&ui, &c, "match-late.txt", "late.txt")?;
+                            rename_item(&ui, &c, "match-late.txt", "late.txt")?;
                             let mut c = c.borrow_mut();
                             let session = c.panes[0].finder.as_ref().ok_or("no finder")?.id;
                             c.open_find(0, 3);
@@ -2192,7 +2205,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(found(&c) == ["match-close.txt", "match-move.txt", "match-new.txt"], "late rename removes the old path while preserving the newer query")?;
                     expect(root.join("rename-search/late.txt").is_file(), "the rename itself completed")?;
                     s.pass("renaming search results refreshes matches and descendant paths, and preserves newer queries");
-                    rename_found(&ui, &c, "match-close.txt", "closed.txt")?;
+                    rename_item(&ui, &c, "match-close.txt", "closed.txt")?;
                     c.borrow_mut().close_found(0);
                 }
                 109 => {
@@ -2202,7 +2215,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                 }
                 110 => {
                     if !searched(&c, "match-move*") { return Ok(false); }
-                    rename_found(&ui, &c, "match-move.txt", "moved.txt")?;
+                    rename_item(&ui, &c, "match-move.txt", "moved.txt")?;
                     c.borrow_mut().navigate(0, root.join("refresh-left"), Mode::New(None));
                 }
                 111 => {
@@ -2263,6 +2276,96 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     s.pass("late rename never reopens a closed search or interrupts navigation");
                 }
                 120 => {
+                    if !idle(&c) { return Ok(false); }
+                    let tree = root.join("naming-search");
+                    std::fs::create_dir(&tree).map_err(|e| e.to_string())?;
+                    for name in ["normal-old.txt", "normal-query.txt"] {
+                        std::fs::write(tree.join(name), name).map_err(|e| e.to_string())?;
+                    }
+                    c.borrow_mut().navigate(0, tree, Mode::New(None));
+                }
+                121..=144 => {
+                    let case = (s.step - 121) / 4;
+                    let phase = (s.step - 121) % 4;
+                    let tree = root.join("naming-search");
+                    let query = if case == 2 { "normal-query*" } else { "normal-*" };
+                    let target = ["normal-renamed.txt", "normal-created.txt", "normal-query-new.txt", "normal-closed.txt", "normal-moved.txt", "normal-failed.txt"][case];
+                    match phase {
+                        0 => {
+                            if !idle(&c) { return Ok(false); }
+                            expect(c.borrow().panes[0].found.is_none(), "naming starts from the ordinary listing")?;
+                            let (send, receive) = mpsc::channel();
+                            s.naming_gate = Some(send);
+                            NAMING_GATE.set(Some(receive));
+                            match case {
+                                0 => rename_item(&ui, &c, "normal-old.txt", target)?,
+                                2 => rename_item(&ui, &c, "normal-query.txt", target)?,
+                                _ => {
+                                    ctrl_key(&ui, 0, "n");
+                                    expect(ui.get_name_open(), "Ctrl+N opens new file")?;
+                                    ui.invoke_name_done(true, target.into());
+                                }
+                            }
+                            expect(c.borrow().operations == 1 && !tree.join(target).exists(), "the naming worker is waiting")?;
+                            c.borrow_mut().search_tree(0, "normal-*");
+                        }
+                        1 => {
+                            if !search_answered(&c.borrow(), "normal-*") { return Ok(false); }
+                            let mut c = c.borrow_mut();
+                            s.session = c.panes[0].finder.as_ref().ok_or("no finder")?.id;
+                            match case {
+                                2 => {
+                                    c.open_find(0, 3);
+                                    c.find_done(true, query);
+                                }
+                                3 => c.close_found(0),
+                                4 => c.navigate(0, root.join("refresh-left"), Mode::New(None)),
+                                5 => std::fs::write(tree.join(target), "existing").map_err(|e| e.to_string())?,
+                                _ => {}
+                            }
+                        }
+                        2 => {
+                            let c = c.borrow();
+                            if c.panes[0].pending.is_some() || (case == 2 && !search_answered(&c, query)) { return Ok(false); }
+                            if case == 2 {
+                                expect(c.panes[0].finder.as_ref().is_some_and(|f| f.id == s.session), "changing the query reuses the old index before completion")?;
+                            }
+                            if matches!(case, 0 | 1 | 2 | 5) {
+                                expect(!c.data(0).rows.iter().any(|e| e.name == target), "the pre-operation index lacks the target")?;
+                            }
+                            s.naming_gate.take().ok_or("no naming gate")?.send(()).map_err(|e| e.to_string())?;
+                        }
+                        _ => {
+                            if !idle(&c) { return Ok(false); }
+                            match case {
+                                0..=2 => {
+                                    if !searched(&c, query) { return Ok(false); }
+                                    let rows = found(&c);
+                                    expect(rows.contains(&target.into()) && !rows.contains(&"normal-old.txt".into()), "the refreshed index includes the new path and drops the old path")?;
+                                    if case == 2 {
+                                        expect(rows == [target], "the refreshed index uses the latest query")?;
+                                    }
+                                    c.borrow_mut().close_found(0);
+                                }
+                                3 | 4 => {
+                                    let mut c = c.borrow_mut();
+                                    let expected_dir = if case == 3 { tree.clone() } else { root.join("refresh-left") };
+                                    expect(c.panes[0].found.is_none() && c.panes[0].finder.is_none() && c.data(0).dir == expected_dir, "completion does not restart a closed search or interrupt navigation")?;
+                                    expect(tree.join(target).is_file(), "the file operation succeeded")?;
+                                    if case == 4 {
+                                        c.navigate(0, tree.clone(), Mode::New(None));
+                                    }
+                                }
+                                _ => {
+                                    expect(ui.get_message_error() && c.borrow().panes[0].finder.as_ref().is_some_and(|f| f.id == s.session), "a failed creation reports an error without rescanning")?;
+                                    expect(!found(&c).contains(&target.into()), "failure leaves the existing query results intact")?;
+                                }
+                            }
+                            s.pass(&format!("naming completion with recursive search: {target}"));
+                        }
+                    }
+                }
+                145 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

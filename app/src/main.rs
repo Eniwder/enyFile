@@ -1382,9 +1382,9 @@ impl Controller {
                 match result {
                     Ok(path) => {
                         self.message(format!("完了: {}", shown(&path)));
-                        if let Some(root) = search_root {
-                            self.invalidate_search(p, &root);
-                        } else if self.data(p).dir == dir
+                        self.invalidate_search(p, &dir, search_root.as_deref());
+                        if search_root.is_none()
+                            && self.data(p).dir == dir
                             && self.panes[p].pending.as_ref().is_none_or(|mode| {
                                 matches!(
                                     mode,
@@ -1918,7 +1918,11 @@ impl Controller {
         }
         self.operations += 1;
         let fallback_dir = dir.clone();
+        let smoke_gate = smoke::take_naming_gate();
         let worker = std::thread::Builder::new().spawn(move || {
+            if let Some(gate) = smoke_gate {
+                let _ = gate.recv();
+            }
             let target = dir.join(&name);
             let result = match kind {
                 NameKind::Rename(old) => shell::rename(&old, &name).map(|_| target),
