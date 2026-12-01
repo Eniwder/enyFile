@@ -69,6 +69,7 @@ enum Mode {
     Return(Saved),
 }
 struct Job {
+    progress: Arc<Mutex<Instant>>,
     generation: u64,
     path: PathBuf,
     source: Option<Arc<Snapshot>>,
@@ -270,6 +271,15 @@ impl Worker {
                         continue;
                     }
                 }
+                let mut last_progress = Instant::now();
+                *job.progress.lock().unwrap() = last_progress;
+                let mut progress = || {
+                    let now = Instant::now();
+                    if now.duration_since(last_progress) >= Duration::from_millis(250) {
+                        *job.progress.lock().unwrap() = now;
+                        last_progress = now;
+                    }
+                };
                 let result = if let Some(source) = job.source {
                     let rows = source
                         .unfiltered
@@ -282,10 +292,12 @@ impl Worker {
                         source.incomplete,
                     ))
                 } else {
-                    listing::read(&job.path, job.show_hidden).map(|(dir, rows, incomplete)| {
-                        let volume = listing::volume(&dir).map(Arc::new);
-                        (dir, rows, volume, incomplete)
-                    })
+                    listing::read(&job.path, job.show_hidden, &mut progress).map(
+                        |(dir, rows, incomplete)| {
+                            let volume = listing::volume(&dir).map(Arc::new);
+                            (dir, rows, volume, incomplete)
+                        },
+                    )
                 };
                 let result = result.map(|(dir, mut rows, volume, incomplete)| {
                     listing::sort(&mut rows, job.column, job.descending);
@@ -426,6 +438,7 @@ struct Pane {
     /// Navigation intent only; refreshes and sorts must not invalidate a Shell lookup.
     navigation: u64,
     pending: Option<Mode>,
+    listing_progress: Arc<Mutex<Instant>>,
     /// A change notification arrived while a listing was in flight.
     stale: bool,
     watch: Option<shell::Watch>,
@@ -644,11 +657,11 @@ impl Controller {
             }
         }
     }
-    fn arm_listing_timeout(&self, p: usize) {
+    fn arm_listing_timeout(&self, p: usize, delay: Duration) {
         let generation = self.panes[p].generation;
         self.panes[p]
             .deadline
-            .start(slint::TimerMode::SingleShot, LISTING_TIMEOUT, move || {
+            .start(slint::TimerMode::SingleShot, delay, move || {
                 if let Some(c) = CONTROLLER.with(|c| c.borrow().clone()) {
                     c.borrow_mut().listing_timed_out(p, generation);
                 }
@@ -657,6 +670,11 @@ impl Controller {
     fn listing_timed_out(&mut self, p: usize, generation: u64) {
         let pane = &mut self.panes[p];
         if pane.generation != generation || pane.pending.is_none() {
+            return;
+        }
+        let idle = pane.listing_progress.lock().unwrap().elapsed();
+        if idle < LISTING_TIMEOUT {
+            self.arm_listing_timeout(p, LISTING_TIMEOUT - idle);
             return;
         }
         // Invalidate late replies; keep the last successful listing and its history.
@@ -1025,7 +1043,9 @@ impl Controller {
         };
         pane.generation += 1;
         pane.pending = Some(mode);
+        pane.listing_progress = Arc::new(Mutex::new(Instant::now()));
         pane.worker.submit(Job {
+            progress: pane.listing_progress.clone(),
             generation: pane.generation,
             path,
             source: None,
@@ -1036,7 +1056,7 @@ impl Controller {
             automatic,
         });
         self.busy(p, true);
-        self.arm_listing_timeout(p);
+        self.arm_listing_timeout(p, LISTING_TIMEOUT);
     }
     fn typed_path(&mut self, p: usize, text: String) {
         self.active(p);
@@ -1154,7 +1174,9 @@ impl Controller {
         let pane = &mut self.panes[p];
         pane.generation += 1;
         pane.pending = Some(Mode::Sort);
+        pane.listing_progress = Arc::new(Mutex::new(Instant::now()));
         pane.worker.submit(Job {
+            progress: pane.listing_progress.clone(),
             generation: pane.generation,
             path: source.dir.clone(),
             source: Some(source),
@@ -1165,7 +1187,7 @@ impl Controller {
             automatic: false,
         });
         self.busy(p, true);
-        self.arm_listing_timeout(p);
+        self.arm_listing_timeout(p, LISTING_TIMEOUT);
     }
     /// Breadcrumb click: open that ancestor with the folder we came from focused.
     fn crumb(&mut self, p: usize, i: usize) {
@@ -1201,9 +1223,17 @@ impl Controller {
     /// Reloads the shown folders after our own operation: change notifications never arrive
     /// on some shares (WSL's \\wsl$), so the watch alone would leave deleted items listed.
     fn refresh_shown(&mut self, except: Option<usize>) {
+        self.refresh_visible(except, false);
+    }
+    fn refresh_visible(&mut self, except: Option<usize>, on_focus: bool) {
         for p in 0..self.visible() {
             let dir = self.data(p).dir.clone();
-            if Some(p) == except || dir.as_os_str().is_empty() || self.panes[p].found.is_some() {
+            if Some(p) == except
+                // A focus change alone must not restart a recursive comparison.
+                || (on_focus && self.compare_side(p).is_some())
+                || dir.as_os_str().is_empty()
+                || self.panes[p].found.is_some()
+            {
                 continue;
             }
             if self.panes[p].pending.is_some() {
@@ -3005,6 +3035,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         worker: Worker::new(p),
         retiring_worker: None,
+        listing_progress: Arc::new(Mutex::new(Instant::now())),
         generation: 0,
         navigation: 0,
         pending: None,
@@ -3152,7 +3183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let c = c.clone();
                 slint::Timer::single_shot(Duration::ZERO, move || {
                     if let Some(c) = c.upgrade() {
-                        c.borrow_mut().refresh_shown(None);
+                        c.borrow_mut().refresh_visible(None, true);
                     }
                 });
             }
@@ -3359,6 +3390,7 @@ mod tests {
         let path = std::env::current_dir().unwrap();
         let submit = |worker: &Worker, generation, path: &Path| {
             worker.submit(Job {
+                progress: Arc::new(Mutex::new(Instant::now())),
                 generation,
                 path: path.to_owned(),
                 source: None,
@@ -3440,6 +3472,7 @@ mod tests {
             (2, None, None, false),
         ] {
             worker.submit(Job {
+                progress: Arc::new(Mutex::new(Instant::now())),
                 generation,
                 path: path.clone(),
                 source,

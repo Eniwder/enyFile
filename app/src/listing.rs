@@ -42,10 +42,22 @@ impl Entry {
     }
 }
 /// Call on a thread with COM initialized (type names and icons come from the Shell).
-pub fn read(path: &Path, show_hidden: bool) -> Result<(PathBuf, Vec<Entry>, bool), String> {
+pub fn read(
+    path: &Path,
+    show_hidden: bool,
+    mut progress: impl FnMut(),
+) -> Result<(PathBuf, Vec<Entry>, bool), String> {
     let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    let Scan { rows, incomplete } = scan_partial(&canonical, show_hidden)?;
-    let rows = rows.into_iter().map(|raw| entry(&canonical, raw)).collect();
+    progress();
+    let Scan { rows, incomplete } = scan_dir(&canonical, show_hidden, false, &mut progress)?;
+    let rows = rows
+        .into_iter()
+        .map(|raw| {
+            let row = entry(&canonical, raw);
+            progress();
+            row
+        })
+        .collect();
     Ok((canonical, rows, incomplete))
 }
 /// What a folder read gives for one entry, before the Shell is asked for its type and icon.
@@ -57,7 +69,7 @@ pub struct Raw {
     pub directory: bool,
 }
 pub fn scan_strict(dir: &Path, show_hidden: bool) -> Result<Vec<Raw>, String> {
-    scan_dir(dir, show_hidden, true).map(|result| result.rows)
+    scan_dir(dir, show_hidden, true, || {}).map(|result| result.rows)
 }
 
 pub struct Scan {
@@ -66,13 +78,22 @@ pub struct Scan {
 }
 
 pub fn scan_partial(dir: &Path, show_hidden: bool) -> Result<Scan, String> {
-    scan_dir(dir, show_hidden, false)
+    scan_dir(dir, show_hidden, false, || {})
 }
 
-fn scan_dir(dir: &Path, show_hidden: bool, strict: bool) -> Result<Scan, String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| e.to_string())?
-        .map(|entry| entry.map(|entry| (entry.file_name(), entry.metadata())));
+fn scan_dir(
+    dir: &Path,
+    show_hidden: bool,
+    strict: bool,
+    mut progress: impl FnMut(),
+) -> Result<Scan, String> {
+    let entries = fs::read_dir(dir).map_err(|e| e.to_string())?;
+    progress();
+    let entries = entries.map(|entry| {
+        let entry = entry?;
+        progress();
+        Ok((entry.file_name(), entry.metadata()))
+    });
     scan_entries(entries, show_hidden, strict)
 }
 fn scan_entries(
