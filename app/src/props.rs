@@ -147,6 +147,9 @@ fn usage_with_metadata(
         // stops there: std's next call would only retry FindNextFileW, which may fail for good.
         let mut partial = false;
         for (n, entry) in entries.enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             let Ok(entry) = entry else {
                 partial = true;
                 break;
@@ -1044,22 +1047,25 @@ mod tests {
         assert_eq!(checkpoints, [512, 513]);
         assert_eq!(total.unreadable, 1);
 
-        count.set(0);
-        let result = usage_with_metadata(
-            &dir,
-            &cancel,
-            |_| panic!("cancellation should precede progress"),
-            |_| {
-                count.set(count.get() + 1);
-                if count.get() == 512 {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            },
-        )
-        .unwrap();
-        assert_eq!(result, None);
-        assert_eq!(count.get(), 512);
+        for stop_after in [1, 512] {
+            count.set(0);
+            cancel.store(false, Ordering::Relaxed);
+            let result = usage_with_metadata(
+                &dir,
+                &cancel,
+                |_| panic!("cancellation should precede progress"),
+                |_| {
+                    count.set(count.get() + 1);
+                    if count.get() == stop_after {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                },
+            )
+            .unwrap();
+            assert_eq!(result, None);
+            assert_eq!(count.get(), stop_after);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

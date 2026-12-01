@@ -107,29 +107,30 @@ fn scan_dir(
     }
     let entries = entries.map_err(|e| e.to_string())?;
     progress();
-    let entries = entries.map(|entry| {
-        let entry = entry?;
+    scan_entries(entries, show_hidden, strict, stopped, |entry| {
         progress();
-        Ok((entry.file_name(), entry.metadata()))
-    });
-    scan_entries(entries, show_hidden, strict, stopped)
+        (entry.file_name(), entry.metadata())
+    })
 }
-fn scan_entries(
-    entries: impl Iterator<Item = io::Result<(OsString, io::Result<fs::Metadata>)>>,
+fn scan_entries<T>(
+    entries: impl Iterator<Item = io::Result<T>>,
     show_hidden: bool,
     strict: bool,
     stopped: impl Fn() -> bool,
+    mut metadata: impl FnMut(T) -> (OsString, io::Result<fs::Metadata>),
 ) -> Result<Option<Scan>, String> {
     let mut scan = Scan {
         rows: Vec::new(),
         incomplete: false,
     };
     for entry in entries {
-        // Check after enumeration and metadata I/O, before handling either error.
         if stopped() {
             return Ok(None);
         }
-        let (name, meta) = entry.map_err(|e| e.to_string())?;
+        let (name, meta) = metadata(entry.map_err(|e| e.to_string())?);
+        if stopped() {
+            return Ok(None);
+        }
         let meta = match meta {
             Ok(meta) => meta,
             Err(e) if strict => return Err(e.to_string()),
@@ -664,12 +665,12 @@ mod tests {
         let mut calls = 0;
         let entries = std::iter::from_fn(|| {
             calls += 1;
-            Some(Err(std::io::Error::new(
+            Some(Err::<(), _>(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
                 "enumeration disconnected",
             )))
         });
-        assert!(super::scan_entries(entries, false, false, || false).is_err());
+        assert!(scan_entries(entries, false, false, || false, |_| unreachable!()).is_err());
         assert_eq!(calls, 1);
     }
     use super::*;
@@ -688,15 +689,49 @@ mod tests {
             (io::ErrorKind::NotFound, false),
         ] {
             let unavailable = || Ok((OsString::from("unavailable"), Err(kind.into())));
-            let scan = scan_entries([unavailable(), entry()].into_iter(), true, false, || false)
-                .unwrap()
-                .unwrap();
+            let scan = scan_entries(
+                [unavailable(), entry()].into_iter(),
+                true,
+                false,
+                || false,
+                std::convert::identity,
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(scan.incomplete, incomplete);
             assert_eq!(scan.rows.len(), 1);
             assert_eq!(scan.rows[0].name, "visible");
             assert!(
-                scan_entries([unavailable(), entry()].into_iter(), true, true, || false).is_err()
+                scan_entries(
+                    [unavailable(), entry()].into_iter(),
+                    true,
+                    true,
+                    || false,
+                    std::convert::identity
+                )
+                .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn stopped_enumeration_skips_metadata_and_ignores_enumeration_failure() {
+        use std::cell::Cell;
+
+        for entry in [Ok(()), Err(io::ErrorKind::PermissionDenied.into())] {
+            let stopped = Cell::new(false);
+            let entries = std::iter::once_with(|| {
+                stopped.set(true);
+                entry
+            });
+            let result = scan_entries(
+                entries,
+                true,
+                true,
+                || stopped.get(),
+                |_| panic!("metadata must not be requested after cancellation"),
+            );
+            assert!(result.unwrap().is_none());
         }
     }
 
@@ -708,17 +743,22 @@ mod tests {
         for strict in [false, true] {
             for fail in [false, true] {
                 let calls = Cell::new(0);
-                let entries = std::iter::from_fn(|| {
-                    calls.set(calls.get() + 1);
-                    let meta = if fail && calls.get() == 2 {
-                        Err(io::ErrorKind::PermissionDenied.into())
-                    } else {
-                        Ok(metadata.clone())
-                    };
-                    Some(Ok((OsString::from("entry"), meta)))
-                })
-                .take(3);
-                let result = scan_entries(entries, true, strict, || calls.get() >= 2);
+                let entries = (0..3).map(Ok);
+                let result = scan_entries(
+                    entries,
+                    true,
+                    strict,
+                    || calls.get() >= 2,
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        let meta = if fail && calls.get() == 2 {
+                            Err(io::ErrorKind::PermissionDenied.into())
+                        } else {
+                            Ok(metadata.clone())
+                        };
+                        (OsString::from("entry"), meta)
+                    },
+                );
                 assert!(result.unwrap().is_none());
                 assert_eq!(calls.get(), 2);
             }
