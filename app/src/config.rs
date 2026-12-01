@@ -144,6 +144,48 @@ fn lock_settings(file: &Path) -> io::Result<fs::File> {
     Ok(lock)
 }
 
+fn parse_settings(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+}
+
+fn is_bookmark(value: &Value) -> bool {
+    value["name"].is_string() && value["path"].is_string()
+}
+
+fn merge_bookmarks(latest: &mut Value, old: &[Value], new: &[Value]) -> Result<(), String> {
+    let array = latest
+        .as_array_mut()
+        .ok_or("ブックマーク一覧の形式が正しくありません")?;
+    let valid: Vec<_> = array
+        .iter()
+        .filter(|b| is_bookmark(b))
+        .map(|b| json!({"name": b["name"], "path": b["path"]}))
+        .collect();
+    if valid == old {
+        // Keep custom properties of retained bookmarks and untouched malformed entries.
+        let existing = std::mem::take(array);
+        let mut existing: Vec<_> = existing.into_iter().map(Some).collect();
+        for bookmark in new {
+            let matched = existing.iter_mut().find(|entry| {
+                entry.as_ref().is_some_and(|entry| {
+                    entry["name"] == bookmark["name"] && entry["path"] == bookmark["path"]
+                })
+            });
+            array.push(
+                matched
+                    .and_then(Option::take)
+                    .unwrap_or_else(|| bookmark.clone()),
+            );
+        }
+        array.extend(existing.into_iter().flatten().filter(|b| !is_bookmark(b)));
+    } else if new.starts_with(old) {
+        array.extend_from_slice(&new[old.len()..]);
+    } else if valid != new {
+        return Err("別のウィンドウでブックマークが編集されたため、設定を上書きしません".into());
+    }
+    Ok(())
+}
+
 impl Config {
     /// A missing file gives the defaults; it is created on the first save. A file that is not
     /// valid settings is set aside first (`config.json.broken-<time>`), so a save never
@@ -152,7 +194,7 @@ impl Config {
     pub fn load(file: PathBuf) -> Self {
         let lock = lock_settings(&file);
         let (raw, notice, blocked) = match fs::read(&file) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(bytes) => match parse_settings(&bytes) {
                 Ok(raw) if raw.is_object() => (raw, None, false),
                 _ => {
                     let now = jiff::ZonedDateTime::now();
@@ -186,13 +228,22 @@ impl Config {
                 true,
             ),
         };
-        let mut config = Self::from_value(file, raw);
+        let mut config = Self::from_value(file, &raw);
         config.saved_settings = config.settings();
-        config.notice = notice;
+        config.notice = notice.or_else(|| {
+            let bookmarks = &raw["bookmarks"];
+            (!bookmarks.is_null()
+                && bookmarks
+                    .as_array()
+                    .is_none_or(|items| items.iter().any(|b| !is_bookmark(b))))
+            .then(|| {
+                "設定ファイルに読み込めないブックマークがあります。元の記述は保持します".into()
+            })
+        });
         config.blocked = blocked;
         config
     }
-    fn from_value(file: PathBuf, raw: Value) -> Self {
+    fn from_value(file: PathBuf, raw: &Value) -> Self {
         let places = std::array::from_fn(|i| {
             raw["places"][PLACES[i]]
                 .as_str()
@@ -490,7 +541,7 @@ impl Config {
         let current = self.settings();
         let _lock = lock_settings(&self.file).map_err(|e| e.to_string())?;
         let mut latest: Value = match fs::read(&self.file) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Ok(bytes) => parse_settings(&bytes).map_err(|e| e.to_string())?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
             Err(e) => return Err(e.to_string()),
         };
@@ -510,7 +561,7 @@ impl Config {
             }
             match key.as_str() {
                 // These objects contain independently editable settings.
-                "places" | "start" | "columns" | "colors" | "font" | "agent" => {
+                "places" | "start" | "columns" | "colors" | "font" | "agent" | "drive_dirs" => {
                     let old = old.and_then(Value::as_object).unwrap();
                     let new = new.and_then(Value::as_object).unwrap();
                     let entry = latest.entry(key.clone()).or_insert_with(|| json!({}));
@@ -533,6 +584,14 @@ impl Config {
                             }
                         }
                     }
+                }
+                "bookmarks" => {
+                    let entry = latest.entry(key.clone()).or_insert_with(|| json!([]));
+                    merge_bookmarks(
+                        entry,
+                        old.and_then(Value::as_array).unwrap(),
+                        new.and_then(Value::as_array).unwrap(),
+                    )?;
                 }
                 "show_hidden" => {
                     let old = hidden_flags(old.unwrap());
@@ -613,6 +672,40 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn bom_and_unreadable_bookmarks_survive_concurrent_additions() {
+        let dir = std::env::temp_dir().join(format!("enyfile-config-bom-{}", std::process::id()));
+        let file = dir.join("config.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, b"\xef\xbb\xbf{\"bookmarks\":[{\"name\":42}]}").unwrap();
+        let mut first = Config::load(file.clone());
+        let mut second = Config::load(file.clone());
+        assert!(
+            first
+                .notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("ブックマーク"))
+        );
+        for (config, name) in [(&mut first, "First"), (&mut second, "Second")] {
+            config.bookmarks.push(Bookmark {
+                name: name.into(),
+                path: name.into(),
+            });
+            config.save().unwrap();
+        }
+        let latest = Config::load(file.clone());
+        let names: Vec<_> = latest.bookmarks.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["First", "Second"]);
+        let raw = parse_settings(&fs::read(&file).unwrap()).unwrap();
+        assert!(
+            raw["bookmarks"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"name": 42}))
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn stale_instances_save_only_their_changes() {
         let dir = std::env::temp_dir().join(format!("enyfile-config-merge-{}", std::process::id()));
