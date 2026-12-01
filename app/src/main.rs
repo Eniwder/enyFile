@@ -1401,7 +1401,7 @@ impl Controller {
             Reply::MemoryBaseline(Ok(text)) => {
                 if self.config.agent_memory_approved.is_none() {
                     self.config.agent_memory_approved = Some(text);
-                    if let Err(e) = self.config.save() {
+                    if let Err(e) = self.save_config() {
                         self.fail(format!("設定を保存できません: {e}"));
                     }
                 }

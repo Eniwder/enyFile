@@ -455,7 +455,7 @@ impl Controller {
             }
             // Only line ends: nothing anyone could be told to do.
             self.config.agent_memory_approved = Some(text);
-            if let Err(e) = self.config.save() {
+            if let Err(e) = self.save_config() {
                 self.fail(format!("設定を保存できません: {e}"));
             }
             return;
@@ -516,7 +516,7 @@ impl Controller {
         match code {
             0 => {
                 self.config.agent_memory_approved = Some(text);
-                match self.config.save() {
+                match self.save_config() {
                     Ok(()) => self.message("メモリの変更を採用しました"),
                     Err(e) => self.fail(format!("設定を保存できません: {e}")),
                 }

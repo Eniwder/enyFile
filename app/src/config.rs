@@ -199,6 +199,29 @@ fn is_bookmark(value: &Value) -> bool {
     value["name"].is_string() && value["path"].is_string()
 }
 
+fn read_bookmarks(value: Option<&Value>) -> Vec<Bookmark> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|bookmark| {
+            Some(Bookmark {
+                name: bookmark["name"].as_str()?.to_string(),
+                path: PathBuf::from(bookmark["path"].as_str()?),
+            })
+        })
+        .collect()
+}
+
+fn bookmark_settings(bookmarks: &[Bookmark]) -> Value {
+    Value::Array(
+        bookmarks
+            .iter()
+            .map(|b| json!({ "name": b.name, "path": b.path.to_string_lossy() }))
+            .collect(),
+    )
+}
+
 fn is_extension_color(rule: &Value) -> bool {
     rule["exts"].is_string() && rule["color"].as_str().and_then(theme::parse).is_some()
 }
@@ -384,20 +407,7 @@ impl Config {
             .as_f64()
             .map_or(1.0, |o| o as f32)
             .clamp(0.3, 1.0);
-        let bookmarks = raw["bookmarks"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|b| {
-                        Some(Bookmark {
-                            name: b["name"].as_str()?.to_string(),
-                            path: PathBuf::from(b["path"].as_str()?),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let bookmarks = read_bookmarks(raw.get("bookmarks"));
         let colors = theme::BASE
             .iter()
             .map(|(key, _, default)| {
@@ -609,12 +619,7 @@ impl Config {
         if let Some(memory) = &self.agent_memory_approved {
             settings["agent"]["memory"] = json!(memory);
         }
-        settings["bookmarks"] = Value::Array(
-            self.bookmarks
-                .iter()
-                .map(|b| json!({ "name": b.name, "path": b.path.to_string_lossy() }))
-                .collect(),
-        );
+        settings["bookmarks"] = bookmark_settings(&self.bookmarks);
         settings
     }
 
@@ -622,7 +627,7 @@ impl Config {
         if self.blocked {
             return Err("起動時に設定ファイルを読めなかったため、上書きしません".into());
         }
-        let current = self.settings();
+        let mut current = self.settings();
         let _lock = lock_settings(&self.file).map_err(|e| e.to_string())?;
         let mut latest: Value = match fs::read(&self.file) {
             Ok(bytes) => parse_settings(&bytes).map_err(|e| e.to_string())?,
@@ -746,6 +751,8 @@ impl Config {
             let _ = fs::remove_file(&temp);
             return Err(e.to_string());
         }
+        self.bookmarks = read_bookmarks(latest.get("bookmarks"));
+        current["bookmarks"] = bookmark_settings(&self.bookmarks);
         self.saved_settings = current;
         Ok(())
     }
@@ -829,8 +836,30 @@ mod tests {
             config.save().unwrap();
         }
         let latest = Config::load(file.clone());
-        let names: Vec<_> = latest.bookmarks.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(second.bookmarks, latest.bookmarks);
+        let names: Vec<_> = second.bookmarks.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, ["First", "Second"]);
+
+        // A custom property on a retained bookmark survives the subsequent edits.
+        let mut raw = parse_settings(&fs::read(&file).unwrap()).unwrap();
+        let retained = raw["bookmarks"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"] == "First")
+            .unwrap();
+        retained["custom"] = json!(true);
+        fs::write(&file, raw.to_string()).unwrap();
+
+        second.bookmarks[1].name = "Renamed".into();
+        second.save().unwrap();
+        second.bookmarks.swap(0, 1);
+        second.save().unwrap();
+        let latest = Config::load(file.clone());
+        assert_eq!(second.bookmarks, latest.bookmarks);
+        let names: Vec<_> = latest.bookmarks.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Renamed", "First"]);
+
         let raw = parse_settings(&fs::read(&file).unwrap()).unwrap();
         assert!(
             raw["bookmarks"]
@@ -838,6 +867,14 @@ mod tests {
                 .unwrap()
                 .contains(&json!({"name": 42}))
         );
+        assert_eq!(raw["bookmarks"][1]["custom"], true);
+
+        let baseline = second.saved_settings.clone();
+        second.bookmarks[0].name = "Unsaved".into();
+        fs::write(&file, "{invalid").unwrap();
+        assert!(second.save().is_err());
+        assert_eq!(second.bookmarks[0].name, "Unsaved");
+        assert_eq!(second.saved_settings, baseline);
         let _ = fs::remove_dir_all(dir);
     }
 
