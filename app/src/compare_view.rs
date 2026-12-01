@@ -29,6 +29,8 @@ pub(super) struct Comparing {
     base: [Arc<Snapshot>; 2],
     /// Sort order before the comparison, which shows both sides by name.
     sort: [(usize, bool); 2],
+    /// A manual refresh commits its listings together.
+    refresh: Option<[Option<Arc<Snapshot>>; 2]>,
     checking: Option<FolderCheck>,
     matches: Option<Matches>,
     pub(super) counts: [usize; 4],
@@ -103,6 +105,75 @@ impl Drop for FolderCheck {
 }
 
 impl Controller {
+    pub(super) fn refresh_compare(&mut self) {
+        let panes = self.compare.as_ref().unwrap().panes;
+        if panes.iter().any(|&p| {
+            matches!(
+                self.panes[p].pending,
+                Some(Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_))
+            )
+        }) {
+            self.message("フォルダの読み込み中です");
+            return;
+        }
+        self.cancel_compare_refresh();
+        self.compare.as_mut().unwrap().refresh = Some([None, None]);
+        for p in panes {
+            self.navigate(p, self.data(p).dir.clone(), Mode::CompareRefresh);
+        }
+    }
+
+    pub(super) fn cancel_compare_refresh(&mut self) {
+        let Some(c) = &mut self.compare else { return };
+        if c.refresh.take().is_none() {
+            return;
+        }
+        for p in c.panes {
+            let pane = &mut self.panes[p];
+            if matches!(pane.pending, Some(Mode::CompareRefresh)) {
+                pane.generation += 1;
+                pane.pending = None;
+                pane.stale = false;
+                pane.deadline.stop();
+                self.busy(p, false);
+            }
+        }
+    }
+
+    pub(super) fn complete_compare_refresh(
+        &mut self,
+        p: usize,
+        result: Result<Arc<Snapshot>, String>,
+    ) {
+        let data = match result {
+            Ok(data) => data,
+            Err(error) => {
+                self.cancel_compare_refresh();
+                self.fail(format!("比較を更新できません: {error}"));
+                return;
+            }
+        };
+        let side = self.compare_side(p).unwrap();
+        let c = self.compare.as_mut().unwrap();
+        let refresh = c.refresh.as_mut().unwrap();
+        refresh[side] = Some(data);
+        if refresh.iter().any(Option::is_none) {
+            return;
+        }
+        let panes = c.panes;
+        let snapshots = c.refresh.take().unwrap().map(Option::unwrap);
+        let stale = panes.map(|p| std::mem::take(&mut self.panes[p].stale));
+        for (p, data) in panes.into_iter().zip(snapshots) {
+            self.panes[p].pending = Some(Mode::Refresh);
+            self.complete(p, self.panes[p].generation, Ok(data));
+        }
+        for (p, stale) in panes.into_iter().zip(stale) {
+            if stale {
+                self.navigate(p, self.data(p).dir.clone(), Mode::Automatic);
+            }
+        }
+    }
+
     pub(super) fn compare_summary(&self, p: usize) -> String {
         match self.compare.as_ref().filter(|c| c.panes.contains(&p)) {
             Some(c) => {
@@ -220,6 +291,7 @@ impl Controller {
             only_diff: false,
             base: panes.map(|p| self.data(p)),
             sort,
+            refresh: None,
             checking: None,
             matches: None,
             counts: [0; 4],
@@ -417,46 +489,56 @@ impl Controller {
     /// Back to the folders as loaded. `keep`: a pane that opened another folder (its list
     /// is already the new one).
     pub(super) fn end_compare(&mut self, keep: Option<usize>) {
+        self.cancel_compare_refresh();
         let Some(c) = self.compare.take() else { return };
         drop(c.checking);
         for (s, &p) in c.panes.iter().enumerate() {
             let model = &self.panes[p].model;
             *model.compare.borrow_mut() = None;
-            if keep == Some(p) {
-                continue;
+            if keep != Some(p) {
+                self.restore_comparison_listing(p, c.base[s].clone());
             }
-            let current = (model.special.get().is_none())
-                .then(|| {
-                    model
-                        .selection
-                        .borrow()
-                        .current
-                        .and_then(|i| model.data.borrow().rows.get(i).map(|e| e.path.clone()))
-                })
-                .flatten();
-            let base = c.base[s].clone();
+            let pane = &mut self.panes[p];
+            let order_changed = (pane.column, pane.descending) != c.sort[s];
+            (pane.column, pane.descending) = c.sort[s];
+            let current = pane.model.selection.borrow().current;
+            if order_changed && (pane.pending.is_none() || matches!(pane.pending, Some(Mode::Sort)))
             {
-                let mut selection = model.selection.borrow_mut();
-                selection.current = current
-                    .and_then(|path| base.positions.get(&path).copied())
-                    .or_else(|| (!base.rows.is_empty()).then_some(0));
-                selection.anchor = None;
-            }
-            model
-                .special
-                .set((base.rows.is_empty() && base.offset() == 1).then_some(Special::Parent));
-            *model.data.borrow_mut() = base;
-            model.page_start.set(0);
-            model.notify.reset();
-            if c.sort[s] != (0, false) {
-                (self.panes[p].column, self.panes[p].descending) = c.sort[s];
                 self.rearrange(p);
-            } else if let Some(i) = self.panes[p].model.selection.borrow().current {
+            } else if keep != Some(p)
+                && let Some(i) = current
+            {
                 self.reveal(p, i);
             }
             self.paint(p);
         }
         self.message("比較を終了しました");
+    }
+
+    fn restore_comparison_listing(&self, p: usize, base: Arc<Snapshot>) {
+        let model = &self.panes[p].model;
+        let current = (model.special.get().is_none())
+            .then(|| {
+                model
+                    .selection
+                    .borrow()
+                    .current
+                    .and_then(|i| model.data.borrow().rows.get(i).map(|e| e.path.clone()))
+            })
+            .flatten();
+        {
+            let mut selection = model.selection.borrow_mut();
+            selection.current = current
+                .and_then(|path| base.positions.get(&path).copied())
+                .or_else(|| (!base.rows.is_empty()).then_some(0));
+            selection.anchor = None;
+        }
+        model
+            .special
+            .set((base.rows.is_empty() && base.offset() == 1).then_some(Special::Parent));
+        *model.data.borrow_mut() = base;
+        model.page_start.set(0);
+        model.notify.reset();
     }
 }
 

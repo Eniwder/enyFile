@@ -129,7 +129,11 @@ impl Pane {
                 self.back.push(old);
                 saved
             }
-            Mode::Refresh | Mode::Automatic | Mode::Sort | Mode::Pasted(_) => Some(old),
+            Mode::Refresh
+            | Mode::CompareRefresh
+            | Mode::Automatic
+            | Mode::Sort
+            | Mode::Pasted(_) => Some(old),
             Mode::Made(path) => Some(Saved {
                 path: data.dir.clone(),
                 selection: Selection::only([path.clone()]),

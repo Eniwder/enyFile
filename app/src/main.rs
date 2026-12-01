@@ -58,6 +58,7 @@ enum Mode {
     Back,
     Forward,
     Refresh,
+    CompareRefresh,
     /// Background refresh: never start a stopped WSL distribution.
     Automatic,
     /// Refresh and move the cursor to exactly the created or renamed item.
@@ -89,6 +90,7 @@ struct Naming {
     pane: usize,
     dir: PathBuf,
     kind: NameKind,
+    search: Option<u64>,
     /// Lower-cased names already in the folder (the renamed item itself excluded).
     taken: HashSet<String>,
 }
@@ -97,8 +99,8 @@ enum Reply {
     Icons(usize),
     Drives(Arc<Vec<Drive>>),
     Menu(ctxmenu::Response),
-    /// Rename or creation done: (pane, folder, result path).
-    Made(usize, PathBuf, Result<PathBuf, String>),
+    /// Rename or creation done: (pane, folder, originating search, result path).
+    Made(usize, PathBuf, Option<u64>, Result<PathBuf, String>),
     Listing(usize, u64, Result<Arc<Snapshot>, String>),
     AutomaticSkipped(usize, u64, String),
     Changed(usize, PathBuf),
@@ -437,6 +439,8 @@ struct Pane {
     /// Navigation intent only; refreshes and sorts must not invalidate a Shell lookup.
     navigation: u64,
     pending: Option<Mode>,
+    /// The worker's order can differ after a comparison ends during a read.
+    pending_order: (usize, bool),
     listing_progress: Arc<Mutex<Instant>>,
     /// A change notification arrived while a listing was in flight.
     stale: bool,
@@ -674,6 +678,7 @@ impl Controller {
             self.arm_listing_timeout(p, LISTING_TIMEOUT - idle);
             return;
         }
+        let comparing = matches!(pane.pending, Some(Mode::CompareRefresh));
         // Invalidate late replies; keep the last successful listing and its history.
         pane.generation += 1;
         pane.pending = None;
@@ -683,6 +688,9 @@ impl Controller {
             .worker
             .recover(&mut pane.retiring_worker, || Worker::new(p));
         self.busy(p, false);
+        if comparing {
+            self.cancel_compare_refresh();
+        }
         recovery::record(format!(
             "listing timeout: pane={}, generation={generation}, worker_slot_available={can_retry}, last_folder={}",
             p + 1,
@@ -1017,8 +1025,9 @@ impl Controller {
         }
     }
     fn navigate(&mut self, p: usize, path: PathBuf, mode: Mode) {
-        let automatic = matches!(mode, Mode::Automatic);
-        let show_hidden = self.config.show_hidden[p];
+        if self.compare_side(p).is_some() && !matches!(mode, Mode::CompareRefresh) {
+            self.cancel_compare_refresh();
+        }
         let pane = &mut self.panes[p];
         if matches!(
             mode,
@@ -1033,6 +1042,18 @@ impl Controller {
         if !matches!(mode, Mode::Return(_)) {
             pane.finder = None;
         }
+        self.submit_listing(p, path, None, mode);
+    }
+    fn submit_listing(
+        &mut self,
+        p: usize,
+        path: PathBuf,
+        source: Option<Arc<Snapshot>>,
+        mode: Mode,
+    ) {
+        let automatic = source.is_none() && matches!(mode, Mode::Automatic);
+        let show_hidden = self.config.show_hidden[p];
+        let pane = &mut self.panes[p];
         // Opening a folder drops the filter (see `complete`); refreshes keep it.
         let filter = match mode {
             Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_) => None,
@@ -1040,12 +1061,13 @@ impl Controller {
         };
         pane.generation += 1;
         pane.pending = Some(mode);
+        pane.pending_order = (pane.column, pane.descending);
         pane.listing_progress = Arc::new(Mutex::new(Instant::now()));
         pane.worker.submit(Job {
             progress: pane.listing_progress.clone(),
             generation: pane.generation,
             path,
-            source: None,
+            source,
             column: pane.column,
             descending: pane.descending,
             show_hidden,
@@ -1135,6 +1157,7 @@ impl Controller {
                     );
                 }
             }
+            3 if self.compare_side(p).is_some() => self.refresh_compare(),
             3 => self.navigate(p, data.dir.clone(), Mode::Refresh),
             4 => self.set_path(p, &data.dir),
             _ => {}
@@ -1167,24 +1190,7 @@ impl Controller {
     /// Sorts and filters the entries already in memory again (no disk read).
     fn rearrange(&mut self, p: usize) {
         let source = self.data(p);
-        let show_hidden = self.config.show_hidden[p];
-        let pane = &mut self.panes[p];
-        pane.generation += 1;
-        pane.pending = Some(Mode::Sort);
-        pane.listing_progress = Arc::new(Mutex::new(Instant::now()));
-        pane.worker.submit(Job {
-            progress: pane.listing_progress.clone(),
-            generation: pane.generation,
-            path: source.dir.clone(),
-            source: Some(source),
-            column: pane.column,
-            descending: pane.descending,
-            show_hidden,
-            filter: pane.filter.as_ref().map(|(_, f)| f.clone()),
-            automatic: false,
-        });
-        self.busy(p, true);
-        self.arm_listing_timeout(p, LISTING_TIMEOUT);
+        self.submit_listing(p, source.dir.clone(), Some(source), Mode::Sort);
     }
     /// Breadcrumb click: open that ancestor with the folder we came from focused.
     fn crumb(&mut self, p: usize, i: usize) {
@@ -1373,12 +1379,21 @@ impl Controller {
                     }
                 }
             }
-            Reply::Made(p, dir, result) => {
+            Reply::Made(p, dir, search, result) => {
                 self.operations -= 1;
                 match result {
                     Ok(path) => {
                         self.message(format!("完了: {}", shown(&path)));
-                        if self.data(p).dir == dir
+                        if let Some(id) = search {
+                            if let Some(text) = self.panes[p]
+                                .found
+                                .as_ref()
+                                .filter(|found| found.id == id)
+                                .map(|found| found.text.clone())
+                            {
+                                self.search_tree(p, &text);
+                            }
+                        } else if self.data(p).dir == dir
                             && self.panes[p].pending.as_ref().is_none_or(|mode| {
                                 matches!(
                                     mode,
@@ -1434,7 +1449,19 @@ impl Controller {
             return;
         }
         self.panes[p].deadline.stop();
+        if matches!(self.panes[p].pending, Some(Mode::CompareRefresh)) {
+            self.complete_compare_refresh(p, result);
+            return;
+        }
         let mode = self.panes[p].pending.take().unwrap_or(Mode::Refresh);
+        let pane = &self.panes[p];
+        if pane.pending_order != (pane.column, pane.descending)
+            && let Ok(data) = &result
+        {
+            // Keep the original action and its selection rules. Only redo the sort.
+            self.submit_listing(p, data.dir.clone(), Some(data.clone()), mode);
+            return;
+        }
         let reloaded = !matches!(&mode, Mode::Sort);
         let focus_list = matches!(
             &mode,
@@ -1851,6 +1878,7 @@ impl Controller {
             pane: p,
             dir,
             kind,
+            search: self.panes[p].found.as_ref().map(|found| found.id),
             taken,
         });
         if let Some(ui) = self.ui.upgrade() {
@@ -1884,7 +1912,11 @@ impl Controller {
             return;
         }
         let Naming {
-            pane, dir, kind, ..
+            pane,
+            dir,
+            kind,
+            search,
+            ..
         } = naming;
         if let NameKind::Rename(old) = &kind
             && old.file_name().is_some_and(|n| n == name.as_str())
@@ -1907,10 +1939,15 @@ impl Controller {
                     .map(|_| target)
                     .map_err(|e| e.to_string()),
             };
-            post(Reply::Made(pane, dir, result));
+            post(Reply::Made(pane, dir, search, result));
         });
         if let Err(error) = worker {
-            self.handle(Reply::Made(pane, fallback_dir, Err(error.to_string())));
+            self.handle(Reply::Made(
+                pane,
+                fallback_dir,
+                search,
+                Err(error.to_string()),
+            ));
         }
     }
     /// Refresh the drive buttons or pane rows from the same drive snapshot.
@@ -3080,6 +3117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         generation: 0,
         navigation: 0,
         pending: None,
+        pending_order: (0, false),
         stale: false,
         watch: None,
         busy: slint::Timer::default(),

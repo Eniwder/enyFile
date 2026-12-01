@@ -32,7 +32,7 @@ pub(super) struct Session {
 }
 /// Search results of query `id`; they grow while the walk runs.
 pub(super) struct Found {
-    id: u64,
+    pub(super) id: u64,
     pub(super) text: String,
     root: PathBuf,
     /// The folder view to return to.

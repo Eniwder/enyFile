@@ -123,6 +123,13 @@ fn found(c: &Rc<RefCell<Controller>>) -> Vec<String> {
     found.sort();
     found
 }
+fn rename_found(ui: &App, c: &Rc<RefCell<Controller>>, old: &str, new: &str) -> Result<(), String> {
+    click(ui, 0, index(c, 0, old)?, false);
+    fkey(ui, 0, slint::platform::Key::F2);
+    expect(ui.get_name_open(), "F2 opens rename from a search result")?;
+    ui.invoke_name_done(true, new.into());
+    Ok(())
+}
 fn click(ui: &App, p: i32, i: i32, ctrl: bool) {
     ui.invoke_pointer(p, i, ctrl, false, 0);
     ui.invoke_pointer(p, i, false, false, 1);
@@ -315,7 +322,11 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
     let timer = slint::Timer::default();
     let started = Instant::now();
     let state = RefCell::new(State {
-        step: 0,
+        step: if std::env::var_os("ENYFILE_SMOKE_REFRESH_ONLY").is_some() {
+            96
+        } else {
+            0
+        },
         drop_check: Rc::new(RefCell::new(None)),
         drop_refresh_checked: false,
         probe: None,
@@ -2051,8 +2062,138 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     }
                 }
                 96 => {
+                    if !idle(&c) { return Ok(false); }
+                    for (dir, files) in [
+                        ("refresh-left", ["left.txt", "common.txt"]),
+                        ("refresh-right", ["right.txt", "common.txt"]),
+                        ("refresh-destination", ["a.txt", "z.txt"]),
+                    ] {
+                        let dir = root.join(dir);
+                        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                        for (index, name) in files.into_iter().enumerate() {
+                            let path = dir.join(name);
+                            std::fs::write(&path, vec![b'x'; index + 1]).map_err(|e| e.to_string())?;
+                            let file = std::fs::File::options().write(true).open(path).map_err(|e| e.to_string())?;
+                            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + index as u64)).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    let mut c = c.borrow_mut();
+                    c.panes[0].filter = None;
+                    c.panes[1].filter = None;
+                    c.navigate(0, root.join("refresh-left"), Mode::New(None));
+                    c.navigate(1, root.join("refresh-right"), Mode::New(None));
+                }
+                97 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    c.active(1);
+                    c.active(0);
+                    for (p, column) in [1, 2].into_iter().enumerate() {
+                        c.panes[p].column = column;
+                        c.panes[p].descending = true;
+                        c.rearrange(p);
+                    }
+                    c.toggle_compare();
+                }
+                98 => {
+                    if !idle(&c) { return Ok(false); }
+                    // Disable notifications before changing the opposite folder.
+                    c.borrow_mut().panes[1].watch = None;
+                    std::fs::remove_file(root.join("refresh-right/right.txt")).map_err(|e| e.to_string())?;
+                    std::fs::write(root.join("refresh-right/fresh.txt"), "fresh").map_err(|e| e.to_string())?;
+                    expect(names(&c, 1).contains(&"right.txt".into()), "right listing is stale before F5")?;
+                    fkey(&ui, 0, slint::platform::Key::F5);
+                }
+                99 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(compared(&c, 1).contains(&"fresh.txt".into()) && !names(&c, 1).contains(&"right.txt".into()), "left F5 sees right-side changes without notifications")?;
+                    let mut c = c.borrow_mut();
+                    let before = c.data(0);
+                    c.command(0, 3);
+                    let generations = [0, 1].map(|p| c.panes[p].generation);
+                    let staged = Arc::new(Snapshot::new(before.dir.clone(), Vec::new(), None));
+                    c.complete(0, generations[0], Ok(staged));
+                    expect(Arc::ptr_eq(&before, &c.data(0)), "the first success stays staged")?;
+                    c.complete(1, generations[1], Err("forced compare read failure".into()));
+                    expect(ui.get_message_error() && ui.get_message().contains("forced compare read failure"), "a failed side reports a comparison error")?;
+                    expect(Arc::ptr_eq(&before, &c.data(0)), "a failed side leaves the old comparison intact")?;
+                    c.command(0, 3);
+                    let generation = c.panes[1].generation;
+                    c.panes[1].listing_progress = Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
+                    c.listing_timed_out(1, generation);
+                    expect(ui.get_message_error() && c.panes[..2].iter().all(|pane| pane.pending.is_none()), "a timeout cancels both requests and reports an error")?;
+                    expect(Arc::ptr_eq(&before, &c.data(0)), "a timeout leaves the old comparison intact")?;
+                    c.command(1, 3);
+                    let generations = [0, 1].map(|p| c.panes[p].generation);
+                    c.end_compare(None);
+                    for (p, generation) in generations.into_iter().enumerate() {
+                        expect(c.panes[p].generation != generation, "comparison exit invalidates its listing replies")?;
+                        let late = Arc::new(Snapshot::new(root.join("refresh-destination"), Vec::new(), None));
+                        c.complete(p, generation, Ok(late));
+                    }
+                    s.pass("comparison F5 refreshes both sides, stages results, reports failures and timeouts, and discards replies after exit");
+                }
+                100..=102 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    expect(c.compare.is_none(), "comparison ended")?;
+                    for (p, column) in [1, 2].into_iter().enumerate() {
+                        expect((c.panes[p].column, c.panes[p].descending) == (column, true), "comparison restores each pane's original sort")?;
+                    }
+                    if s.step > 100 {
+                        let moved = s.step - 101;
+                        let data = c.data(moved);
+                        expect(data.dir == root.join("refresh-destination"), "comparison exit preserves the moved pane's new folder")?;
+                        expect(data.rows.iter().map(|row| row.name.as_str()).eq(["z.txt", "a.txt"]), "the destination rows use the restored order")?;
+                        expect(c.panes[moved].model.special.get() == Some(Special::Parent), "moving keeps the destination cursor on the parent row")?;
+                    }
+                    if s.step < 102 {
+                        c.toggle_compare();
+                        c.navigate(s.step - 100, root.join("refresh-destination"), Mode::New(None));
+                    } else {
+                        s.pass("ending comparison explicitly or by moving either pane restores both sort orders");
+                        let tree = root.join("rename-search");
+                        std::fs::create_dir_all(tree.join("match-dir")).map_err(|e| e.to_string())?;
+                        for path in ["match-old.txt", "match-away.txt", "match-late.txt", "match-dir/match-child.txt"] {
+                            std::fs::write(tree.join(path), path).map_err(|e| e.to_string())?;
+                        }
+                        c.navigate(0, tree, Mode::New(None));
+                    }
+                }
+                103 => {
+                    if !idle(&c) { return Ok(false); }
+                    c.borrow_mut().search_tree(0, "match*");
+                }
+                104..=107 => {
+                    if !searched(&c, "match*") { return Ok(false); }
+                    match s.step {
+                        104 => rename_found(&ui, &c, "match-old.txt", "match-new.txt")?,
+                        105 => {
+                            expect(found(&c).contains(&"match-new.txt".into()) && !found(&c).contains(&"match-old.txt".into()), "a renamed match replaces the old search row")?;
+                            rename_found(&ui, &c, "match-away.txt", "away.txt")?;
+                        }
+                        106 => {
+                            expect(!found(&c).contains(&"match-away.txt".into()) && !found(&c).contains(&"away.txt".into()), "a renamed non-match disappears")?;
+                            rename_found(&ui, &c, "match-dir", "renamed-dir")?;
+                        }
+                        _ => {
+                            expect(found(&c).contains(&"renamed-dir\\match-child.txt".into()) && !found(&c).iter().any(|name| name.starts_with("match-dir\\")), "renaming a folder updates descendant paths")?;
+                            rename_found(&ui, &c, "match-late.txt", "late.txt")?;
+                            let mut c = c.borrow_mut();
+                            c.search_tree(0, "match-new*");
+                            s.session = c.panes[0].found.as_ref().ok_or("no replacement query")?.id;
+                        }
+                    }
+                }
+                108 => {
+                    if !searched(&c, "match-new*") { return Ok(false); }
+                    expect(c.borrow().panes[0].found.as_ref().is_some_and(|f| f.id == s.session) && found(&c) == ["match-new.txt"], "late rename does not restart a newer query")?;
+                    expect(root.join("rename-search/late.txt").is_file(), "the rename itself completed")?;
+                    s.pass("renaming search results refreshes matches and descendant paths, and preserves newer queries");
+                }
+                109 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
-                    expect(!ui.window().is_visible(), "closing is allowed after file worker startup failures")?;
+                    expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());
                 }
                 _ => {}
