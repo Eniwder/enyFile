@@ -117,7 +117,7 @@ pub fn compare_children(
                         let (_, b) = b.next().unwrap();
                         let attr_diff = a.attributes ^ b.attributes;
                         result.changed |= a.directory != b.directory
-                            || attr_diff & reparse != 0
+                            || reparse_differs(a.attributes, b.attributes)
                             || (!a.directory
                                 && (a.size != b.size
                                     || time_differs(a.modified, b.modified)
@@ -265,20 +265,32 @@ pub fn align<'a>(
 /// File size, modified time (FAT keeps even seconds), and A R H S attributes.
 /// Matched folders are classified by their contents check.
 fn differ(a: &Entry, b: &Entry) -> Diff {
+    let reparse = reparse_differs(a.attributes, b.attributes);
     if a.directory {
-        return Diff::default();
+        return Diff {
+            kind: if reparse { 3 } else { 0 },
+            ..Diff::default()
+        };
     }
     let size = a.size != b.size;
     let time = time_differs(a.modified, b.modified);
     let attr = (a.attributes ^ b.attributes) & FILE_DIFF_ATTRIBUTES != 0;
     Diff {
-        kind: if size || time || attr { 3 } else { 0 },
+        kind: if size || time || attr || reparse {
+            3
+        } else {
+            0
+        },
         size,
         time,
         attr,
         pending: false,
         unreadable: false,
     }
+}
+
+fn reparse_differs(a: u32, b: u32) -> bool {
+    (a ^ b) & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
 }
 
 fn time_differs(a: std::time::SystemTime, b: std::time::SystemTime) -> bool {
@@ -477,6 +489,87 @@ mod tests {
 
         new[0].attributes |= FILE_ATTRIBUTE_REPARSE_POINT.0;
         assert!(folder_changes(&old, &new, false, &stop).is_empty());
+    }
+
+    #[test]
+    fn junction_difference_is_visible_at_both_depths() {
+        let root =
+            std::env::temp_dir().join(format!("enyfile-compare-junction-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Cleanup(root);
+        let old = root.0.join("old");
+        let new = root.0.join("new");
+        let target = root.0.join("target");
+        std::fs::create_dir(&target).unwrap();
+        for parent in [&old, &new] {
+            std::fs::create_dir_all(parent.join("nested")).unwrap();
+            std::fs::create_dir(parent.join("same")).unwrap();
+        }
+        for (old_parent, new_parent) in [
+            (old.clone(), new.clone()),
+            (old.join("nested"), new.join("nested")),
+        ] {
+            std::fs::create_dir(old_parent.join("item")).unwrap();
+            let status = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(new_parent.join("item"))
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+        }
+        let load = |parent: &Path| {
+            ["item", "nested", "same"]
+                .into_iter()
+                .map(|name| {
+                    let path = parent.join(name);
+                    let mut row = entry(name, true, 0, 0);
+                    row.attributes = std::fs::symlink_metadata(&path).unwrap().file_attributes();
+                    row.path = Arc::new(path);
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
+        let old = load(&old);
+        let new = load(&new);
+        assert_eq!(
+            folder_pairs(&old, &new),
+            vec![
+                [old[1].path.clone(), new[1].path.clone()],
+                [old[2].path.clone(), new[2].path.clone()]
+            ]
+        );
+        let folders = folder_changes(&old, &new, false, &AtomicBool::new(false));
+        for only_diff in [false, true] {
+            let (aligned, shown) = align_with_folders(&old, &new, only_diff, &folders);
+            assert_eq!(aligned.counts, [0, 0, 2, 1]);
+            assert_eq!(aligned.unreadable, 0);
+            let kinds = if only_diff { vec![3, 3] } else { vec![3, 3, 0] };
+            assert_eq!(
+                aligned
+                    .diffs
+                    .iter()
+                    .map(|diff| diff.kind)
+                    .collect::<Vec<_>>(),
+                kinds
+            );
+            for side in shown {
+                assert_eq!(
+                    side.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+                    if only_diff {
+                        vec!["item", "nested"]
+                    } else {
+                        vec!["item", "nested", "same"]
+                    }
+                );
+            }
+        }
     }
 
     #[test]
