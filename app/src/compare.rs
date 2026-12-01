@@ -23,34 +23,66 @@ pub enum FolderState {
 
 pub type FolderStates = HashMap<Arc<PathBuf>, FolderState>;
 
-/// Matches two listings sorted by `listing::name_order`. Indexes refer to the base listings.
+/// Matches names independently of display order, then merges the two name-sorted listings.
+/// Indexes refer to the base listings.
 pub fn match_rows(old: &[Entry], new: &[Entry]) -> Vec<[Option<usize>; 2]> {
-    let mut pairs = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    loop {
-        let pair = match (old.get(i), new.get(j)) {
-            (Some(a), Some(b)) if a.directory == b.directory && a.name_fold == b.name_fold => {
-                i += 1;
-                j += 1;
-                [Some(i - 1), Some(j - 1)]
+    let mut pairs: Vec<_> = (0..old.len()).map(|i| [Some(i), None]).collect();
+    let mut taken = vec![false; new.len()];
+    // Reserve exact matches before a case-insensitive match can claim them.
+    {
+        let mut exact = HashMap::with_capacity(new.len());
+        for (j, entry) in new.iter().enumerate() {
+            exact.insert((entry.directory, entry.wide_name.as_slice()), j);
+        }
+        for (i, entry) in old.iter().enumerate() {
+            if let Some(j) = exact.remove(&(entry.directory, entry.wide_name.as_slice())) {
+                pairs[i][1] = Some(j);
+                taken[j] = true;
             }
-            (Some(a), Some(b)) if listing::name_order(a, b) == Ordering::Greater => {
-                j += 1;
-                [None, Some(j - 1)]
-            }
-            (Some(_), _) => {
-                i += 1;
-                [Some(i - 1), None]
-            }
-            (None, Some(_)) => {
-                j += 1;
-                [None, Some(j - 1)]
-            }
-            (None, None) => break,
-        };
-        pairs.push(pair);
+        }
     }
-    pairs
+    {
+        let mut folded = HashMap::new();
+        for (j, entry) in new.iter().enumerate().rev() {
+            if !taken[j] {
+                folded
+                    .entry((entry.directory, entry.name_fold.as_str()))
+                    .or_insert_with(Vec::new)
+                    .push(j);
+            }
+        }
+        for (i, entry) in old.iter().enumerate() {
+            if pairs[i][1].is_none()
+                && let Some(j) = folded
+                    .get_mut(&(entry.directory, entry.name_fold.as_str()))
+                    .and_then(Vec::pop)
+            {
+                pairs[i][1] = Some(j);
+                taken[j] = true;
+            }
+        }
+    }
+    let right_only_count = taken.iter().filter(|&&taken| !taken).count();
+    if right_only_count == 0 {
+        return pairs;
+    }
+    let mut right_only = taken
+        .into_iter()
+        .enumerate()
+        .filter_map(|(j, taken)| (!taken).then_some(j))
+        .peekable();
+    let mut display = Vec::with_capacity(old.len() + right_only_count);
+    for (i, pair) in pairs.into_iter().enumerate() {
+        // The left entry supplies the display key for a paired row.
+        while let Some(j) =
+            right_only.next_if(|&j| listing::name_order(&old[i], &new[j]) == Ordering::Greater)
+        {
+            display.push([None, Some(j)]);
+        }
+        display.push(pair);
+    }
+    display.extend(right_only.map(|j| [None, Some(j)]));
+    display
 }
 
 /// Only matched, ordinary folders get a child listing.
@@ -727,6 +759,51 @@ mod tests {
         assert_eq!(only.pairs.len(), 5);
         assert!(shown[0].iter().all(|e| e.name != "a.txt"));
     }
+    #[test]
+    fn natural_order_ties_do_not_hide_exact_matches_or_distinct_names() {
+        let composed = "é.txt";
+        let decomposed = "e\u{301}.txt";
+        let old = [entry(composed, false, 1, 0)];
+        let mut new = [entry(composed, false, 1, 0), entry(decomposed, false, 1, 0)];
+        assert_eq!(listing::name_order(&new[0], &new[1]), Ordering::Equal);
+        listing::sort(&mut new, 0, false);
+        assert_eq!(new[0].name, decomposed);
+        let (all, shown) = align(&old, &new, false);
+        assert_eq!(all.counts, [0, 1, 0, 1]);
+        assert_eq!(all.pairs, [[Some(0), Some(0)], [None, Some(1)]]);
+        assert_eq!(shown[1][0].name, composed);
+        assert_eq!(shown[1][1].name, decomposed);
+        let (only, shown) = align(&old, &new, true);
+        assert_eq!(only.pairs, [[None, Some(0)]]);
+        assert_eq!(shown[1][0].name, decomposed);
+
+        let (distinct, _) = align(&old, &new[..1], true);
+        assert_eq!(distinct.counts, [1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn case_collisions_reserve_exact_matches_and_pair_each_remaining_item_once() {
+        let old = [
+            entry("CASE.txt", false, 1, 0),
+            entry("Case.txt", false, 2, 0),
+            entry("cASE.txt", false, 3, 0),
+        ];
+        let new = [
+            entry("Case.txt", false, 2, 0),
+            entry("case.txt", false, 1, 0),
+        ];
+        assert_eq!(
+            match_rows(&old, &new),
+            [[Some(0), Some(1)], [Some(1), Some(0)], [Some(2), None]]
+        );
+        let (all, shown) = align(&old, &new, false);
+        assert_eq!(all.counts, [1, 0, 0, 2]);
+        assert_eq!(shown.each_ref().map(Vec::len), [3, 2]);
+        let (only, shown) = align(&old, &new, true);
+        assert_eq!(only.pairs, [[Some(0), None]]);
+        assert_eq!(shown[0][0].name, "cASE.txt");
+    }
+
     #[test]
     fn a_folder_and_a_file_of_one_name_are_two_rows() {
         let (aligned, _) = align(
