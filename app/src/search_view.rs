@@ -34,7 +34,7 @@ pub(super) struct Session {
 pub(super) struct Found {
     pub(super) id: u64,
     pub(super) text: String,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     /// The folder view to return to.
     saved: Saved,
     /// Results not in the list yet: they wait while a sort or filter job is in flight,
@@ -334,6 +334,22 @@ impl Controller {
             found.text.clear();
         }
         self.query(p, text);
+    }
+
+    /// A mutation invalidates the walk for this root even after the query changes.
+    pub(super) fn invalidate_search(&mut self, p: usize, root: &std::path::Path) {
+        let pane = &mut self.panes[p];
+        if pane
+            .finder
+            .as_ref()
+            .is_some_and(|session| session.root == root)
+        {
+            pane.finder = None;
+        }
+        if let Some(found) = pane.found.as_ref().filter(|found| found.root == root) {
+            let text = found.text.clone();
+            self.search_tree(p, &text);
+        }
     }
     /// Typing in the recursive search bar: the query waits for a pause in the keys.
     /// Past the index limit every query reads the disk, so it waits for Enter.

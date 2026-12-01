@@ -2154,7 +2154,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         s.pass("ending comparison explicitly or by moving either pane restores both sort orders");
                         let tree = root.join("rename-search");
                         std::fs::create_dir_all(tree.join("match-dir")).map_err(|e| e.to_string())?;
-                        for path in ["match-old.txt", "match-away.txt", "match-late.txt", "match-dir/match-child.txt"] {
+                        for path in ["match-old.txt", "match-away.txt", "match-late.txt", "match-close.txt", "match-move.txt", "match-dir/match-child.txt"] {
                             std::fs::write(tree.join(path), path).map_err(|e| e.to_string())?;
                         }
                         c.navigate(0, tree, Mode::New(None));
@@ -2180,18 +2180,37 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                             expect(found(&c).contains(&"renamed-dir\\match-child.txt".into()) && !found(&c).iter().any(|name| name.starts_with("match-dir\\")), "renaming a folder updates descendant paths")?;
                             rename_found(&ui, &c, "match-late.txt", "late.txt")?;
                             let mut c = c.borrow_mut();
-                            c.search_tree(0, "match-new*");
-                            s.session = c.panes[0].found.as_ref().ok_or("no replacement query")?.id;
+                            let session = c.panes[0].finder.as_ref().ok_or("no finder")?.id;
+                            c.open_find(0, 3);
+                            c.find_done(true, "match-late*; match-new*; match-close*; match-move*");
+                            expect(c.panes[0].finder.as_ref().is_some_and(|f| f.id == session), "the newer query reuses the pre-rename index")?;
                         }
                     }
                 }
                 108 => {
-                    if !searched(&c, "match-new*") { return Ok(false); }
-                    expect(c.borrow().panes[0].found.as_ref().is_some_and(|f| f.id == s.session) && found(&c) == ["match-new.txt"], "late rename does not restart a newer query")?;
+                    if !searched(&c, "match-late*; match-new*; match-close*; match-move*") { return Ok(false); }
+                    expect(found(&c) == ["match-close.txt", "match-move.txt", "match-new.txt"], "late rename removes the old path while preserving the newer query")?;
                     expect(root.join("rename-search/late.txt").is_file(), "the rename itself completed")?;
                     s.pass("renaming search results refreshes matches and descendant paths, and preserves newer queries");
+                    rename_found(&ui, &c, "match-close.txt", "closed.txt")?;
+                    c.borrow_mut().close_found(0);
                 }
                 109 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(c.borrow().panes[0].found.is_none() && root.join("rename-search/closed.txt").is_file(), "late rename does not reopen closed search results")?;
+                    c.borrow_mut().search_tree(0, "match-move*");
+                }
+                110 => {
+                    if !searched(&c, "match-move*") { return Ok(false); }
+                    rename_found(&ui, &c, "match-move.txt", "moved.txt")?;
+                    c.borrow_mut().navigate(0, root.join("refresh-left"), Mode::New(None));
+                }
+                111 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(c.borrow().panes[0].found.is_none() && c.borrow().data(0).dir == root.join("refresh-left") && root.join("rename-search/moved.txt").is_file(), "late rename leaves navigation to another folder intact")?;
+                    s.pass("late rename never reopens a closed search or interrupts navigation");
+                }
+                112 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

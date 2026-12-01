@@ -90,7 +90,7 @@ struct Naming {
     pane: usize,
     dir: PathBuf,
     kind: NameKind,
-    search: Option<u64>,
+    search_root: Option<PathBuf>,
     /// Lower-cased names already in the folder (the renamed item itself excluded).
     taken: HashSet<String>,
 }
@@ -99,8 +99,8 @@ enum Reply {
     Icons(usize),
     Drives(Arc<Vec<Drive>>),
     Menu(ctxmenu::Response),
-    /// Rename or creation done: (pane, folder, originating search, result path).
-    Made(usize, PathBuf, Option<u64>, Result<PathBuf, String>),
+    /// Rename or creation done: (pane, folder, originating search root, result path).
+    Made(usize, PathBuf, Option<PathBuf>, Result<PathBuf, String>),
     Listing(usize, u64, Result<Arc<Snapshot>, String>),
     AutomaticSkipped(usize, u64, String),
     Changed(usize, PathBuf),
@@ -1379,20 +1379,13 @@ impl Controller {
                     }
                 }
             }
-            Reply::Made(p, dir, search, result) => {
+            Reply::Made(p, dir, search_root, result) => {
                 self.operations -= 1;
                 match result {
                     Ok(path) => {
                         self.message(format!("完了: {}", shown(&path)));
-                        if let Some(id) = search {
-                            if let Some(text) = self.panes[p]
-                                .found
-                                .as_ref()
-                                .filter(|found| found.id == id)
-                                .map(|found| found.text.clone())
-                            {
-                                self.search_tree(p, &text);
-                            }
+                        if let Some(root) = search_root {
+                            self.invalidate_search(p, &root);
                         } else if self.data(p).dir == dir
                             && self.panes[p].pending.as_ref().is_none_or(|mode| {
                                 matches!(
@@ -1878,7 +1871,7 @@ impl Controller {
             pane: p,
             dir,
             kind,
-            search: self.panes[p].found.as_ref().map(|found| found.id),
+            search_root: self.panes[p].found.as_ref().map(|found| found.root.clone()),
             taken,
         });
         if let Some(ui) = self.ui.upgrade() {
@@ -1915,7 +1908,7 @@ impl Controller {
             pane,
             dir,
             kind,
-            search,
+            search_root,
             ..
         } = naming;
         if let NameKind::Rename(old) = &kind
@@ -1939,13 +1932,13 @@ impl Controller {
                     .map(|_| target)
                     .map_err(|e| e.to_string()),
             };
-            post(Reply::Made(pane, dir, search, result));
+            post(Reply::Made(pane, dir, search_root, result));
         });
         if let Err(error) = worker {
             self.handle(Reply::Made(
                 pane,
                 fallback_dir,
-                search,
+                None,
                 Err(error.to_string()),
             ));
         }
