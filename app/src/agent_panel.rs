@@ -92,10 +92,12 @@ impl Controller {
         };
         let access = match self.config.agent_access {
             agent::Access::Folder => {
-                format!("書き込み: 表示中のフォルダ以下{panes} · コマンドのネット接続を禁止")
+                format!(
+                    "書き込み: 表示中のフォルダ以下{panes} · コマンドのネット接続を許可しない設定"
+                )
             }
             agent::Access::Extra => format!(
-                "書き込み: 表示中のフォルダ以下{panes} + 追加{}件 · コマンドのネット接続を禁止",
+                "書き込み: 表示中のフォルダ以下{panes} + 追加{}件 · コマンドのネット接続を許可しない設定",
                 self.config.agent_folders.len()
             ),
             agent::Access::Full => "制限なし（サンドボックス解除）".to_string(),
