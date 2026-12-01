@@ -19,6 +19,7 @@ pub enum Target {
     Background(PathBuf),
 }
 pub struct Request {
+    pub pane: usize,
     pub target: Target,
     /// Main window, to give activation back after the menu.
     pub owner: isize,
@@ -27,6 +28,20 @@ pub struct Request {
     /// Run this verb (e.g. "properties" for Alt+Enter) without showing the menu.
     pub verb: Option<&'static str>,
 }
+impl Request {
+    fn run(self, execute: impl FnOnce(Self) -> Outcome) -> Response {
+        Response {
+            pane: self.pane,
+            outcome: execute(self),
+        }
+    }
+}
+
+pub struct Response {
+    pub pane: usize,
+    pub outcome: Outcome,
+}
+
 pub enum Outcome {
     /// Verbs the app handles itself, so its own conflict and rename dialogs are used:
     /// the folder to paste into, the item to rename.
@@ -46,7 +61,7 @@ pub struct Menus {
     hwnd: isize,
 }
 impl Menus {
-    pub fn start(reply: impl Fn(Outcome) + Send + 'static) -> Option<Self> {
+    pub fn start(reply: impl Fn(Response) + Send + 'static) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<Request>();
         let (ready_tx, ready_rx) = mpsc::channel();
         std::thread::spawn(move || unsafe {
@@ -86,7 +101,7 @@ impl Menus {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 if msg.message == WM_APP {
                     while let Ok(request) = rx.try_recv() {
-                        reply(show(hwnd, request));
+                        reply(request.run(|request| show(hwnd, request)));
                     }
                     continue;
                 }
@@ -334,6 +349,28 @@ mod tests {
     use super::*;
     use std::path::Path;
     /// Audit #5: Paste goes into the folder right-clicked, Rename renames the item right-clicked.
+    #[test]
+    fn queued_menu_responses_keep_each_requests_pane_and_target() {
+        let request = |pane, target| Request {
+            pane,
+            target,
+            owner: 0,
+            extended: false,
+            verb: None,
+        };
+        let file = PathBuf::from(r"C:\left\file.txt");
+        let dir = PathBuf::from(r"C:\right");
+        let requests = [
+            request(0, Target::Items(vec![file.clone()])),
+            request(1, Target::Background(dir.clone())),
+        ];
+        let [first, second] = requests;
+        let first = first.run(|r| own_verb("rename", &r.target).unwrap());
+        let second = second.run(|r| own_verb("paste", &r.target).unwrap());
+        assert!(matches!(first, Response { pane: 0, outcome: Outcome::Rename(p) } if p == file));
+        assert!(matches!(second, Response { pane: 1, outcome: Outcome::Paste(p) } if p == dir));
+    }
+
     #[test]
     fn own_verbs_use_the_menu_target() {
         let one = |p: &str| Target::Items(vec![PathBuf::from(p)]);

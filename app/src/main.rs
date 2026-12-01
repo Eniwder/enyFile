@@ -96,7 +96,7 @@ enum Reply {
     /// Per-file icons (exe, lnk, ...) of the listing in this pane are ready.
     Icons(usize),
     Drives(Arc<Vec<Drive>>),
-    Menu(ctxmenu::Outcome),
+    Menu(ctxmenu::Response),
     /// Rename or creation done: (pane, folder, result path).
     Made(usize, PathBuf, Result<PathBuf, String>),
     Listing(usize, u64, Result<Arc<Snapshot>, String>),
@@ -495,8 +495,6 @@ struct Controller {
     agent: Agent,
     drives: Arc<Vec<Drive>>,
     menus: Option<ctxmenu::Menus>,
-    /// Pane the open context menu belongs to.
-    menu_pane: usize,
     finding: Option<Finding>,
     /// Last Ctrl+F text, for Ctrl+G and the next Ctrl+F.
     search: String,
@@ -1362,8 +1360,10 @@ impl Controller {
             Reply::Icons(p) => self.repaint(p),
             Reply::Drives(_) if self.demo => {}
             Reply::Drives(drives) => self.set_drives(drives),
-            Reply::Menu(outcome) => {
-                let p = self.menu_pane;
+            Reply::Menu(ctxmenu::Response { pane: p, outcome }) => {
+                if p >= self.panes.len() {
+                    return;
+                }
                 match outcome {
                     ctxmenu::Outcome::Paste(dir) => self.paste_into(p, Some(dir)),
                     ctxmenu::Outcome::Rename(path) => self.open_name(p, NameKind::Rename(path)),
@@ -1693,9 +1693,9 @@ impl Controller {
             .upgrade()
             .and_then(|ui| hwnd(&ui))
             .map_or(0, |h| h.0 as isize);
-        self.menu_pane = p;
         match &self.menus {
             Some(menus) => menus.show(ctxmenu::Request {
+                pane: p,
                 target,
                 owner,
                 extended,
@@ -3127,7 +3127,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         menus: ctxmenu::Menus::start(|outcome| {
             post(Reply::Menu(outcome));
         }),
-        menu_pane: 0,
         naming: None,
         finding: None,
         search: String::new(),
