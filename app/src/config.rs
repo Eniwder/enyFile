@@ -152,6 +152,18 @@ fn is_bookmark(value: &Value) -> bool {
     value["name"].is_string() && value["path"].is_string()
 }
 
+fn is_extension_color(rule: &Value) -> bool {
+    rule["exts"].is_string() && rule["color"].as_str().and_then(theme::parse).is_some()
+}
+
+fn unreadable_items(value: &Value, valid: impl Fn(&Value) -> bool) -> impl Iterator<Item = &Value> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(move |item| !valid(item))
+}
+
 fn merge_bookmarks(latest: &mut Value, old: &[Value], new: &[Value]) -> Result<(), String> {
     let array = latest
         .as_array_mut()
@@ -231,13 +243,35 @@ impl Config {
         let mut config = Self::from_value(file, &raw);
         config.saved_settings = config.settings();
         config.notice = notice.or_else(|| {
-            let bookmarks = &raw["bookmarks"];
-            (!bookmarks.is_null()
-                && bookmarks
-                    .as_array()
-                    .is_none_or(|items| items.iter().any(|b| !is_bookmark(b))))
-            .then(|| {
-                "設定ファイルに読み込めないブックマークがあります。元の記述は保持します".into()
+            let malformed = [
+                (
+                    "ブックマーク",
+                    unreadable_items(&raw["bookmarks"], is_bookmark)
+                        .next()
+                        .is_some(),
+                ),
+                (
+                    "拡張子の色",
+                    unreadable_items(&raw["ext_colors"], is_extension_color)
+                        .next()
+                        .is_some(),
+                ),
+                (
+                    "エージェントの追加フォルダ",
+                    unreadable_items(&raw["agent"]["folders"], Value::is_string)
+                        .next()
+                        .is_some(),
+                ),
+            ];
+            let names: Vec<_> = malformed
+                .into_iter()
+                .filter_map(|(name, invalid)| invalid.then_some(name))
+                .collect();
+            (!names.is_empty()).then(|| {
+                format!(
+                    "設定ファイルに読み込めない項目があります（{}）。元の記述は保持します",
+                    names.join("、")
+                )
             })
         });
         config.blocked = blocked;
@@ -576,13 +610,41 @@ impl Config {
                         if old.get(field) != new.get(field) {
                             match new.get(field) {
                                 Some(value) => {
-                                    target.insert(field.clone(), value.clone());
+                                    let mut value = value.clone();
+                                    if key == "agent"
+                                        && field == "folders"
+                                        && let Some(existing) = target.get(field)
+                                    {
+                                        value.as_array_mut().unwrap().extend(
+                                            unreadable_items(existing, Value::is_string).cloned(),
+                                        );
+                                    }
+                                    target.insert(field.clone(), value);
                                 }
                                 None => {
                                     target.remove(field);
                                 }
                             }
                         }
+                    }
+                }
+                "ext_colors" => {
+                    let invalid: Vec<_> = latest
+                        .get(key)
+                        .into_iter()
+                        .flat_map(|value| unreadable_items(value, is_extension_color))
+                        .cloned()
+                        .collect();
+                    if invalid.is_empty() && new.is_none() {
+                        latest.remove(key);
+                    } else {
+                        let mut rules = new.and_then(Value::as_array).cloned().unwrap_or_else(|| {
+                            default_extensions().into_iter()
+                                .map(|(ext, color)| json!({"exts": ext, "color": theme::hex(color)}))
+                                .collect()
+                        });
+                        rules.extend(invalid);
+                        latest.insert(key.clone(), Value::Array(rules));
                     }
                 }
                 "bookmarks" => {
