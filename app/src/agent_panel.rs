@@ -33,6 +33,7 @@ pub(super) struct Agent {
     pub(super) clock: slint::Timer,
     /// The memory file's changed text the dialog asks about.
     memory: Option<String>,
+    restoring_memory: bool,
 }
 /// The panel keeps this many log lines, and ↑ goes back this many requests.
 const AGENT_LINES: usize = 1000;
@@ -57,6 +58,7 @@ impl Agent {
             version_generation: 0,
             clock: slint::Timer::default(),
             memory: None,
+            restoring_memory: false,
         }
     }
     pub(super) fn invalidate_version(&mut self) {
@@ -221,7 +223,7 @@ impl Controller {
     /// field (nothing was sent).
     pub(super) fn agent_send(&mut self, text: &str) -> bool {
         let text = text.trim();
-        if text.is_empty() || !self.config.agent_enabled {
+        if text.is_empty() || !self.config.agent_enabled || self.agent.restoring_memory {
             return false;
         }
         if self.agent.run.is_some() {
@@ -437,6 +439,9 @@ impl Controller {
     }
     /// The memory file no longer holds the accepted text: show what changed.
     fn memory_changed(&mut self, text: String) {
+        if self.agent.restoring_memory {
+            return;
+        }
         let Some(ui) = self.ui.upgrade() else { return };
         let approved = self
             .config
@@ -445,6 +450,9 @@ impl Controller {
             .unwrap_or_default();
         let diff = agent::memory_diff(&approved, &text);
         if diff.is_empty() {
+            if self.agent.memory.take().is_some() {
+                self.close_memory_dialog();
+            }
             // Only line ends: nothing anyone could be told to do.
             self.config.agent_memory_approved = Some(text);
             if let Err(e) = self.config.save() {
@@ -468,6 +476,7 @@ impl Controller {
             })
             .collect();
         self.agent.memory = Some(text);
+        ui.set_memory_error("".into());
         ui.set_memory_file(pathinput::display(&self.config.agent_memory()).into());
         ui.set_memory_lines(ModelRc::from(Rc::new(slint::VecModel::from(lines))));
         ui.set_memory_open(true);
@@ -476,6 +485,31 @@ impl Controller {
     }
     /// 0 採用, 1 元に戻す, 2 あとで (the next request asks again).
     pub(super) fn memory_answer(&mut self, code: i32) {
+        if self.agent.restoring_memory {
+            return;
+        }
+        if code == 1 {
+            let Some(reviewed) = self.agent.memory.clone() else {
+                return;
+            };
+            let file = self.config.agent_memory();
+            let approved = self
+                .config
+                .agent_memory_approved
+                .clone()
+                .unwrap_or_default();
+            self.agent.restoring_memory = true;
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_memory_error("".into());
+                ui.set_memory_restoring(true);
+            }
+            std::thread::spawn(move || {
+                post(Reply::MemoryRestored(agent::restore_memory(
+                    &file, &reviewed, &approved,
+                )));
+            });
+            return;
+        }
         let Some(text) = self.agent.memory.take() else {
             return;
         };
@@ -487,21 +521,37 @@ impl Controller {
                     Err(e) => self.fail(format!("設定を保存できません: {e}")),
                 }
             }
-            1 => {
-                let file = self.config.agent_memory();
-                let approved = self
-                    .config
-                    .agent_memory_approved
-                    .clone()
-                    .unwrap_or_default();
-                std::thread::spawn(move || {
-                    post(Reply::MemoryRestored(
-                        std::fs::write(&file, approved).map_err(|e| e.to_string()),
-                    ))
-                });
-            }
             _ => self.message("メモリの変更は保留中です。次の依頼の前にもう一度確認します"),
         }
+        self.close_memory_dialog();
+    }
+
+    pub(super) fn memory_restored(&mut self, result: std::io::Result<agent::MemoryRestore>) {
+        self.agent.restoring_memory = false;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_memory_restoring(false);
+        }
+        match result {
+            Ok(agent::MemoryRestore::Restored) => {
+                self.agent.memory = None;
+                self.close_memory_dialog();
+                self.message("メモリを元に戻しました");
+            }
+            Ok(agent::MemoryRestore::Changed(text)) => {
+                self.message("メモリの内容が変わりました");
+                self.memory_changed(text);
+            }
+            Err(e) => {
+                let message = format!("メモリを元に戻せません: {e}");
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.set_memory_error(message.clone().into());
+                }
+                self.fail(message);
+            }
+        }
+    }
+
+    fn close_memory_dialog(&self) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_memory_open(false);
             if ui.get_agent_open() {

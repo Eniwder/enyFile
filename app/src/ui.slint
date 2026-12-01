@@ -352,12 +352,15 @@ component PropsDialog inherits FocusScope {
 component MemoryDialog inherits Rectangle {
     in property <string> file;
     in property <[AgentLine]> lines;
+    in property <bool> restoring;
+    in property <string> error;
     callback answer(int);
     public function open() { keys.focus(); }
     background: #00000066;
     TouchArea { }
     keys := FocusScope {
         key-pressed(e) => {
+            if root.restoring { return accept; }
             if e.text == Key.Escape { root.answer(2); return accept; }
             if e.modifiers.control || e.modifiers.alt { return reject; }
             if e.text.to-lowercase() == "a" { root.answer(0); return accept; }
@@ -403,11 +406,16 @@ component MemoryDialog inherits Rectangle {
                 }
             }
             Rectangle { height: 4px; }
+            if root.restoring || root.error != "" : Text {
+                text: root.restoring ? "メモリを元に戻しています…" : root.error;
+                color: root.restoring ? Theme.dim : Theme.error;
+                wrap: word-wrap;
+            }
             HorizontalLayout {
                 spacing: 6px; alignment: end;
                 Text { text: "Esc あとで決める（次の依頼の前にもう一度確認）"; color: Theme.dim; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                DialogButton { text: "元に戻す(R)"; clicked => { root.answer(1); } }
-                DialogButton { text: "採用(A)"; primary: true; clicked => { root.answer(0); } }
+                DialogButton { text: "元に戻す(R)"; enabled: !root.restoring; clicked => { root.answer(1); } }
+                DialogButton { text: "採用(A)"; enabled: !root.restoring; primary: true; clicked => { root.answer(0); } }
             }
         }
     }
@@ -823,6 +831,7 @@ component Pane inherits Rectangle {
 component AgentPanel inherits Rectangle {
     in property <[AgentLine]> lines;
     in property <bool> running;
+    in property <bool> restoring-memory;
     in property <string> status;
     in property <string> cli;
     in property <string> access;
@@ -928,7 +937,7 @@ component AgentPanel inherits Rectangle {
                     width: parent.width; height: parent.height;
                     vertical-alignment: center; single-line: true;
                     color: Theme.text; selection-background-color: Theme.selected-bg; selection-foreground-color: Theme.selected-text;
-                    accepted => { if root.send(self.text) { self.text = ""; root.following = true; } }
+                    accepted => { if !root.restoring-memory && root.send(self.text) { self.text = ""; root.following = true; } }
                 }
             }
         }
@@ -1859,6 +1868,8 @@ export component App inherits Window {
     public function focus-props() { props-dialog.open(); }
     // The agent's memory file changed: accept or put back.
     in property <bool> memory-open;
+    in property <bool> memory-restoring;
+    in property <string> memory-error;
     in property <string> memory-file;
     in property <[AgentLine]> memory-lines;
     callback memory-answer(int);
@@ -2218,6 +2229,7 @@ export component App inherits Window {
         visible: root.agent-open;
         x: 2px; y: parent.height - 24px - root.agent-h; width: parent.width - 4px; height: root.agent-h;
         lines: root.agent-lines; running: root.agent-running; status: root.agent-status;
+        restoring-memory: root.memory-restoring;
         cli: root.agent-cli; access: root.agent-access; danger: root.agent-danger;
         send(text) => { return root.agent-send(text); }
         cancel => { root.agent-cancel(); }
@@ -2616,6 +2628,7 @@ export component App inherits Window {
         visible: root.memory-open || self.opacity > 0;
         animate opacity { duration: 120ms; easing: ease-out; }
         file: root.memory-file; lines: root.memory-lines;
+        restoring: root.memory-restoring; error: root.memory-error;
         answer(code) => { root.memory-answer(code); }
     }
     asker := AskDialog {

@@ -772,6 +772,8 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         let generation = c.panes[0].generation;
                         c.panes[0].pending = Some(Mode::Refresh);
                         c.panes[0].stale = true;
+                        c.panes[0].listing_progress =
+                            Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
                         c.listing_timed_out(0, generation);
                         expect(c.panes[0].pending.is_none() && !c.panes[0].stale && !ui.get_p0_busy(), "timeout clears pane waiting state")?;
                         c.complete(0, generation, Err("late failure".into()));
@@ -1700,15 +1702,22 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     if c.borrow().agent.run.is_some() {
                         return Ok(false);
                     }
-                    // The grandchild holds stderr open: finishing at all means it was killed too.
-                    let took = s.cancelled.map_or(Duration::ZERO, |t| t.elapsed());
-                    expect(took < Duration::from_secs(20), &format!("cancel ends the whole process tree ({took:?})"))?;
-                    expect(agent_texts(&c).last().is_some_and(|l| l == "中断しました"), "the log says it was cancelled")?;
-                    // A cancelled run is checked too: the change waits for the user.
-                    let lines: Vec<String> = ui.get_memory_lines().iter().map(|l| l.text.to_string()).collect();
-                    expect(ui.get_memory_open() && lines.iter().any(|l| l == "+ - injected by a run"), &format!("the memory change is shown: {lines:?}"))?;
-                    ui.invoke_memory_answer(1);
-                    expect(!ui.get_memory_open(), "元に戻す closes the dialog")?;
+                    if let Some(cancelled) = s.cancelled.take() {
+                        // The grandchild holds stderr open: finishing at all means it was killed too.
+                        let took = cancelled.elapsed();
+                        expect(took < Duration::from_secs(20), &format!("cancel ends the whole process tree ({took:?})"))?;
+                        expect(agent_texts(&c).last().is_some_and(|l| l == "中断しました"), "the log says it was cancelled")?;
+                        let lines: Vec<String> = ui.get_memory_lines().iter().map(|l| l.text.to_string()).collect();
+                        expect(ui.get_memory_open() && lines.iter().any(|l| l == "+ - injected by a run"), &format!("the memory change is shown: {lines:?}"))?;
+                        ui.invoke_memory_answer(1);
+                        expect(ui.get_memory_open() && ui.get_memory_restoring(), "the dialog stays open until restoration finishes")?;
+                        expect(!ui.invoke_agent_send("blocked during restoration".into()) && c.borrow().agent.run.is_none(), "restoration blocks a new request")?;
+                        return Ok(false);
+                    }
+                    if ui.get_memory_restoring() {
+                        return Ok(false);
+                    }
+                    expect(!ui.get_memory_open(), &format!("successful restoration closes the dialog: {}", ui.get_memory_error()))?;
                     expect(ui.get_agent_badge().is_empty(), "the badge goes when the run ends")?;
                     // The splitter above the panel: its share is saved like the pane splitters.
                     ui.set_agent_split(0.3);
@@ -1757,7 +1766,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     s.pass("a memory change made during a cancelled run is shown and put back");
                     // A change left from before (an edit by hand, a run the filer closed on)
                     // stops the next request before the CLI starts.
-                    std::fs::write(&memory, format!("{approved}- by hand\n")).map_err(|e| e.to_string())?;
+                    std::fs::write(&memory, format!("{approved}- 手動編集\n")).map_err(|e| e.to_string())?;
                     expect(ui.invoke_agent_send("held".into()), "the request is sent")?;
                 }
                 71 => {
@@ -1767,9 +1776,10 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let prompt = std::fs::read_to_string(root.join("agent-prompt.txt")).map_err(|e| e.to_string())?;
                     expect(!prompt.contains("held"), "the CLI is not started with an unaccepted memory")?;
                     expect(ui.get_agent_status() == "メモリの確認待ち" && ui.get_memory_open(), &format!("the change is asked about first ({})", ui.get_agent_status()))?;
+                    expect(ui.get_memory_lines().iter().any(|line| line.text == "+ - 手動編集"), "valid UTF-8 is shown in the review")?;
                     ui.invoke_memory_answer(0);
                     let saved = config::Config::load(root.join("config.json")).agent_memory_approved.unwrap_or_default();
-                    expect(!ui.get_memory_open() && saved.ends_with("- by hand\n"), &format!("採用 saves the new text: {saved:?}"))?;
+                    expect(!ui.get_memory_open() && saved.ends_with("- 手動編集\n"), &format!("採用 saves the new text: {saved:?}"))?;
                     s.pass("a pending memory change holds the next request until accepted");
                 }
                 // Opening a file starts it in its own folder (as Explorer does), not in ours.
@@ -1927,7 +1937,26 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     };
                     s.pass(message);
                 }
-                87 => return Err("done".into()),
+                87 => {
+                    let memory = c.borrow().config.agent_memory();
+                    std::fs::write(&memory, b"memo\n\xff\n").map_err(|e| e.to_string())?;
+                    expect(ui.invoke_agent_send("invalid memory".into()), "the request is sent")?;
+                }
+                88 => {
+                    if c.borrow().agent.run.is_some() {
+                        return Ok(false);
+                    }
+                    let c = c.borrow();
+                    let memory = c.config.agent_memory();
+                    expect(!ui.get_memory_open() && ui.get_message_error(), "invalid UTF-8 produces an error before review")?;
+                    let message = ui.get_message();
+                    expect(message.contains(memory.display().to_string().as_str()) && message.contains("UTF-8 で保存し直してください"), &format!("the error identifies the file and encoding: {message}"))?;
+                    let saved = config::Config::load(root.join("config.json")).agent_memory_approved.unwrap_or_default();
+                    expect(saved.ends_with("- 手動編集\n"), "invalid UTF-8 does not change the approved memory")?;
+                    expect(std::fs::read(&memory).is_ok_and(|bytes| bytes == b"memo\n\xff\n"), "invalid UTF-8 is preserved on disk")?;
+                    s.pass("invalid UTF-8 is rejected before review and does not change memory");
+                }
+                89 => return Err("done".into()),
                 _ => {}
             }
             Ok(true)

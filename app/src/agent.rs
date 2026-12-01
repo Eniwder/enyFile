@@ -10,7 +10,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use windows::Win32::{
@@ -361,10 +361,6 @@ fn check_writable(request: &Request, program: &Path, writable: &[PathBuf]) -> Re
 }
 
 fn execute(request: &Request, shared: &Shared, sink: &dyn Fn(Event) -> bool) -> Outcome {
-    let program = match codex::locate(request.program.as_deref()) {
-        Ok(program) => program,
-        Err(e) => return Outcome::Failed(e),
-    };
     let memory = match read_memory(&request.memory) {
         Ok(memory) => memory,
         Err(e) => return Outcome::Failed(format!("メモリファイルを用意できません: {e}")),
@@ -374,6 +370,10 @@ fn execute(request: &Request, shared: &Shared, sink: &dyn Fn(Event) -> bool) -> 
     let memory = match &request.approved {
         Some(approved) if *approved != memory => return Outcome::MemoryPending,
         _ => cut_memory(memory),
+    };
+    let program = match codex::locate(request.program.as_deref()) {
+        Ok(program) => program,
+        Err(e) => return Outcome::Failed(e),
     };
     let writable = writable(request, |dir| {
         sink(Event::Log(
@@ -520,7 +520,58 @@ pub fn read_memory(file: &Path) -> std::io::Result<String> {
 }
 fn read_memory_file(file: &Path) -> std::io::Result<String> {
     let bytes = read_limited(std::fs::File::open(file)?, MEMORY_BYTES)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} に不正な UTF-8 が含まれます。UTF-8 で保存し直してください",
+                file.display()
+            ),
+        )
+    })
+}
+
+pub enum MemoryRestore {
+    Restored,
+    Changed(String),
+}
+
+pub fn restore_memory(
+    file: &Path,
+    reviewed: &str,
+    approved: &str,
+) -> std::io::Result<MemoryRestore> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut output) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = file.with_file_name(format!(".memory-{}-{id}.tmp", std::process::id()));
+        match std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(output) => break (temp, output),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        let written = output.write_all(approved.as_bytes());
+        drop(output);
+        written?;
+
+        // Prepare the replacement before reading the current file to minimize the race window.
+        let current = read_memory_file(file)?;
+        if current != reviewed {
+            return Ok(MemoryRestore::Changed(current));
+        }
+        std::fs::rename(&temp, file)?;
+        Ok(MemoryRestore::Restored)
+    })();
+    if !matches!(result, Ok(MemoryRestore::Restored)) {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 fn cut_memory(text: String) -> String {
     match text.char_indices().nth(MEMORY_LIMIT) {
@@ -532,6 +583,9 @@ fn cut_memory(text: String) -> String {
 /// A change to the memory, line by line: (0 same, 1 added, 2 removed, 3 same lines left out,
 /// text). Only a line of context around each change is kept; empty when only line ends differ.
 pub fn memory_diff(old: &str, new: &str) -> Vec<(i32, String)> {
+    if old.lines().eq(new.lines()) {
+        return Vec::new();
+    }
     let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
     let (n, m) = (a.len(), b.len());
     let mut ops: Vec<(i32, &str)> = Vec::new();
@@ -564,9 +618,6 @@ pub fn memory_diff(old: &str, new: &str) -> Vec<(i32, String)> {
                 j += 1;
             }
         }
-    }
-    if ops.iter().all(|(kind, _)| *kind == 0) {
-        return Vec::new();
     }
     let near = |k: usize| {
         ops[k.saturating_sub(1)..(k + 2).min(ops.len())]
@@ -978,6 +1029,84 @@ mod tests {
         std::fs::remove_file(file).unwrap();
     }
     #[test]
+    fn restores_only_reviewed_memory_and_cleans_up_the_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("enyfile-memory-restore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("memory.md");
+        std::fs::write(&file, "外部の変更\n").unwrap();
+        assert!(matches!(
+            restore_memory(&file, "確認済みの変更\n", "採用済み\n").unwrap(),
+            MemoryRestore::Changed(text) if text == "外部の変更\n"
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "外部の変更\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Reading works, but the open handle denies the delete sharing needed for rename.
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(&file)
+            .unwrap();
+        assert!(restore_memory(&file, "外部の変更\n", "採用済み\n").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "外部の変更\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(held);
+
+        assert!(matches!(
+            restore_memory(&file, "外部の変更\n", "採用済み\n").unwrap(),
+            MemoryRestore::Restored
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "採用済み\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_memory_is_rejected_before_review_and_left_untouched() {
+        let dir = std::env::temp_dir().join(format!("enyfile-memory-utf8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("memory.md");
+        let invalid = b"memo\n\xff\n";
+        std::fs::write(&file, invalid).unwrap();
+        let assert_message = |message: &str| {
+            assert!(message.contains(&file.display().to_string()), "{message}");
+            assert!(
+                message.contains("UTF-8 で保存し直してください"),
+                "{message}"
+            );
+        };
+        let error = read_memory(&file).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_message(&error.to_string());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _run = start(
+            Request {
+                memory: file.clone(),
+                approved: Some("採用済み\n".into()),
+                ..request(None, Access::Folder)
+            },
+            move |event| tx.send(event).is_ok(),
+        );
+        match rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+            Event::Finished(Outcome::Failed(message)) => assert_message(&message),
+            event => panic!("expected an error before any review event, got {event:?}"),
+        }
+
+        let Err(error) = restore_memory(&file, "確認済み\n", "採用済み\n") else {
+            panic!("restoring invalid memory should fail");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_message(&error.to_string());
+        assert_eq!(std::fs::read(&file).unwrap(), invalid);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn oversized_cli_record_stops_the_job_and_reports_failure() {
         let root = std::env::temp_dir().join(format!("enyfile-cli-limit-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1221,6 +1350,31 @@ mod tests {
         assert_eq!(memory_diff("x\n", ""), [(2, "x".to_string())]);
         // Only line ends: nothing to show.
         assert!(memory_diff("a\nb\n", "a\r\nb").is_empty());
+    }
+
+    #[test]
+    fn large_memory_with_only_line_ending_changes_needs_no_review() {
+        let old = "メモ\n".repeat(2_001);
+        let mut new = "メモ\r\n".repeat(2_001);
+        assert!(old.lines().count() * new.lines().count() > 4_000_000);
+        assert!(memory_diff(&old, &new).is_empty());
+        new.truncate(new.len() - 2);
+        assert!(memory_diff(&old, &new).is_empty());
+
+        new.push('!');
+        let diff = memory_diff(&old, &new);
+        assert_eq!(diff.len(), 4_002);
+        assert!(
+            diff[..2_001]
+                .iter()
+                .all(|(kind, line)| *kind == 2 && line == "メモ")
+        );
+        assert!(
+            diff[2_001..4_001]
+                .iter()
+                .all(|(kind, line)| *kind == 1 && line == "メモ")
+        );
+        assert_eq!(diff.last(), Some(&(1, "メモ!".into())));
     }
     #[test]
     fn events() {

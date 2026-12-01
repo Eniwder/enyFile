@@ -129,9 +129,9 @@ enum Reply {
     AgentFound(String),
     AgentVersion(u64, Result<String, String>),
     /// The memory file at startup, accepted as it is when no accepted text is known yet.
-    MemoryBaseline(String),
+    MemoryBaseline(Result<String, String>),
     /// 元に戻す wrote the accepted memory back.
-    MemoryRestored(Result<(), String>),
+    MemoryRestored(std::io::Result<agent::MemoryRestore>),
     /// The properties dialog `u64` (Alt+Enter): the item read, then its SHA-256.
     Props(u64, Result<props::Info, String>),
     Hash(u64, props::Hashing),
@@ -1396,7 +1396,7 @@ impl Controller {
             Reply::AgentVersion(generation, version) => {
                 self.agent_version_received(generation, version);
             }
-            Reply::MemoryBaseline(text) => {
+            Reply::MemoryBaseline(Ok(text)) => {
                 if self.config.agent_memory_approved.is_none() {
                     self.config.agent_memory_approved = Some(text);
                     if let Err(e) = self.config.save() {
@@ -1404,10 +1404,8 @@ impl Controller {
                     }
                 }
             }
-            Reply::MemoryRestored(result) => match result {
-                Ok(()) => self.message("メモリを元に戻しました"),
-                Err(e) => self.fail(format!("メモリを元に戻せません: {e}")),
-            },
+            Reply::MemoryBaseline(Err(error)) => self.fail(error),
+            Reply::MemoryRestored(result) => self.memory_restored(result),
             Reply::AgentFound(hint) => {
                 if let Some(ui) = self.ui.upgrade() {
                     ui.set_settings_agent_detected(hint.into());
@@ -3312,8 +3310,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let known = c.config.agent_memory_approved.is_some();
         std::thread::spawn(move || {
             // Before this check existed the file was trusted as it was: so it is, once.
-            if let (Ok(text), false) = (agent::read_memory(&memory), known) {
-                post(Reply::MemoryBaseline(text));
+            match agent::read_memory(&memory) {
+                Ok(text) if !known => {
+                    post(Reply::MemoryBaseline(Ok(text)));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    post(Reply::MemoryBaseline(Err(format!(
+                        "メモリファイルを確認できません: {e}"
+                    ))));
+                }
             }
         });
     }
