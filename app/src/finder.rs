@@ -5,7 +5,7 @@ use crate::listing::{self, Entry, Pattern, Raw};
 use std::{
     collections::VecDeque,
     ffi::OsStr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -276,23 +276,8 @@ impl Walk {
                 return true;
             }
         };
-        for raw in &rows {
-            if raw.attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
-                continue;
-            }
-            let path = dir.join(&raw.name);
-            if raw.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
-                self.queue.push_back(path);
-            } else if self.follow {
-                match std::fs::canonicalize(&path) {
-                    Ok(target) if !self.walked.iter().any(|w| target.starts_with(w)) => {
-                        self.walked.push(target);
-                        self.queue.push_back(path);
-                    }
-                    Ok(_) => {}
-                    Err(_) => self.unreadable += 1,
-                }
-            }
+        if !self.queue_children(&dir, &rows, |path| std::fs::canonicalize(path)) {
+            return false;
         }
         let location = match dir.strip_prefix(&self.root) {
             Ok(rel) if !rel.as_os_str().is_empty() => format!("{}\\", rel.display()),
@@ -337,6 +322,39 @@ impl Walk {
             name: raw.name.into_boxed_os_str(),
         }));
         true
+    }
+    fn queue_children(
+        &mut self,
+        dir: &Path,
+        rows: &[Raw],
+        mut resolve: impl FnMut(&Path) -> std::io::Result<PathBuf>,
+    ) -> bool {
+        for raw in rows {
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if raw.attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+                continue;
+            }
+            let path = dir.join(&raw.name);
+            if raw.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+                self.queue.push_back(path);
+            } else if self.follow {
+                let resolved = resolve(&path);
+                if self.stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match resolved {
+                    Ok(target) if !self.walked.iter().any(|w| target.starts_with(w)) => {
+                        self.walked.push(target);
+                        self.queue.push_back(path);
+                    }
+                    Ok(_) => {}
+                    Err(_) => self.unreadable += 1,
+                }
+            }
+        }
+        !self.stop.load(Ordering::Relaxed)
     }
     /// Too many items to keep: the query being answered gets the kept ones first, then
     /// they are dropped and the walk goes on matching as it reads.
@@ -395,7 +413,7 @@ fn located(mut entry: Entry, location: &str) -> Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{path::Path, sync::mpsc};
+    use std::sync::mpsc;
 
     struct Tree(PathBuf);
     impl Tree {
@@ -471,6 +489,46 @@ mod tests {
             worker_done.recv_timeout(timeout),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn stopping_during_link_resolution_does_not_queue_or_resolve_more_children() {
+        let root = PathBuf::from(r"C:\search");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut walk = Walk {
+            root: root.clone(),
+            show_hidden: false,
+            follow: true,
+            limit: INDEX_LIMIT,
+            control: Arc::new((Mutex::new(None), Condvar::new())),
+            stop: stop.clone(),
+            send: Box::new(|_| panic!("cancelled search emitted an event")),
+            queue: VecDeque::new(),
+            walked: vec![root.clone()],
+            dirs: Vec::new(),
+            items: Vec::new(),
+            overflow: false,
+            unreadable: 0,
+            query: None,
+            before_wait: None,
+        };
+        let rows = ["first", "second"].map(|name| Raw {
+            name: name.into(),
+            size: 0,
+            modified: SystemTime::UNIX_EPOCH,
+            attributes: FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0,
+            directory: true,
+        });
+        let mut resolved = Vec::new();
+        assert!(!walk.queue_children(&root, &rows, |path| {
+            resolved.push(path.to_path_buf());
+            stop.store(true, Ordering::Relaxed);
+            Ok(PathBuf::from(r"C:\outside"))
+        }));
+        assert_eq!(resolved, [root.join("first")]);
+        assert!(walk.queue.is_empty());
+        assert_eq!(walk.walked, [root]);
+        assert_eq!(walk.unreadable, 0);
     }
 
     #[test]
