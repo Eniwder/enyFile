@@ -32,9 +32,9 @@ pub struct Entry {
     pub directory: bool,
     pub wide_name: Vec<u16>,
     /// Icon of the kind (extension / folder), always available after `read`.
-    pub type_icon: Arc<str>,
+    pub type_icon: crate::icons::Key,
     /// Icon of this very file (exe, lnk, ...), filled in later; equals `type_icon` otherwise.
-    pub icon: Arc<str>,
+    pub icon: crate::icons::Key,
 }
 impl Entry {
     pub fn hidden(&self) -> bool {
@@ -145,9 +145,15 @@ pub fn entry(dir: &Path, raw: Raw) -> Entry {
     let path = Arc::new(dir.join(&raw.name));
     let icon = if !directory && crate::icons::per_file(&ext) {
         // A saved icon change must miss both the pixel cache and the UI image cache.
-        format!("{}\0{:?}\0{}", path.display(), raw.modified, raw.size).into()
+        crate::icons::Key::Path {
+            path: path.clone(),
+            version: Some((raw.modified, raw.size)),
+        }
     } else if directory && crate::shell::is_junction(&path) {
-        path.to_string_lossy().as_ref().into()
+        crate::icons::Key::Path {
+            path: path.clone(),
+            version: None,
+        }
     } else {
         type_icon.clone()
     };
@@ -339,7 +345,7 @@ pub struct Drive {
     pub name: String,
     pub free: u64,
     pub total: u64,
-    pub icon: Arc<str>,
+    pub icon: crate::icons::Key,
 }
 /// All drive letters with label and space. Slow for network or empty optical drives:
 /// call on the drive thread only.
@@ -379,7 +385,7 @@ pub fn drives() -> Vec<Drive> {
                     None,
                 )
             };
-            let icon: Arc<str> = format!("<drive {letter}>").into();
+            let icon = crate::icons::Key::Shared(format!("<drive {letter}>").into());
             crate::icons::ensure_path(&icon, Path::new(&root_text));
             Drive {
                 root: PathBuf::from(&root_text),
@@ -680,8 +686,8 @@ mod tests {
                 modified: std::time::UNIX_EPOCH,
                 attributes: 0,
                 type_name: "".into(),
-                type_icon: "".into(),
-                icon: "".into(),
+                type_icon: crate::icons::type_key("", false),
+                icon: crate::icons::type_key("", false),
                 directory: false,
                 wide_name: vec![48 + i as u16, 0],
             })

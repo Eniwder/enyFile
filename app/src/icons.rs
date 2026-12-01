@@ -5,12 +5,12 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::{
     collections::{HashMap, VecDeque},
     os::windows::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use windows::{
     Win32::{
@@ -24,6 +24,21 @@ use windows::{
 
 pub type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key {
+    Shared(Arc<str>),
+    Path {
+        path: Arc<PathBuf>,
+        version: Option<(SystemTime, u64)>,
+    },
+}
+
+impl Key {
+    pub fn is_path(&self) -> bool {
+        matches!(self, Self::Path { .. })
+    }
+}
+
 /// Icon pixels by key, with the failed lookups so far and when the last one was made.
 /// A lookup can fail while the Shell is busy; a cached failure would leave a generic icon
 /// for good, so failures are retried, spaced out so that one folder full of the same kind
@@ -33,27 +48,26 @@ type Lookup = (Option<Pixels>, u8, Instant);
 const FILE_LIMIT: usize = 4096;
 #[derive(Default)]
 struct Cache {
-    generic: HashMap<Arc<str>, Lookup>,
-    files: HashMap<Arc<str>, Lookup>,
-    oldest: VecDeque<Arc<str>>,
+    generic: HashMap<Key, Lookup>,
+    files: HashMap<Key, Lookup>,
+    oldest: VecDeque<Key>,
 }
 impl Cache {
-    fn get(&self, key: &str) -> Option<&Lookup> {
-        // The file-version suffix in listing::entry starts with a NUL.
-        if key.contains('\0') {
+    fn get(&self, key: &Key) -> Option<&Lookup> {
+        if key.is_path() {
             self.files.get(key)
         } else {
             self.generic.get(key)
         }
     }
-    fn record(&mut self, key: &Arc<str>, pixels: Option<Pixels>) {
+    fn record(&mut self, key: &Key, pixels: Option<Pixels>) {
         let failures = if pixels.is_some() {
             0
         } else {
             self.get(key).map_or(1, |(_, f, _)| f.saturating_add(1))
         };
         let lookup = (pixels, failures, Instant::now());
-        if key.contains('\0') {
+        if key.is_path() {
             if !self.files.contains_key(key) {
                 if self.files.len() == FILE_LIMIT {
                     self.files.remove(&self.oldest.pop_front().unwrap());
@@ -72,7 +86,7 @@ fn store() -> &'static Mutex<Cache> {
 }
 const ATTEMPTS: u8 = 8;
 pub const RETRY: Duration = Duration::from_millis(700);
-pub fn get(key: &str) -> Option<Pixels> {
+pub fn get(key: &Key) -> Option<Pixels> {
     store()
         .lock()
         .unwrap()
@@ -80,7 +94,7 @@ pub fn get(key: &str) -> Option<Pixels> {
         .and_then(|(pixels, _, _)| pixels.clone())
 }
 /// True when the worker can try this key now.
-pub fn needs_lookup(key: &str) -> bool {
+pub fn needs_lookup(key: &Key) -> bool {
     !store()
         .lock()
         .unwrap()
@@ -89,7 +103,7 @@ pub fn needs_lookup(key: &str) -> bool {
             pixels.is_some() || *failures >= ATTEMPTS || last.elapsed() < RETRY
         })
 }
-fn record(key: &Arc<str>, pixels: Option<Pixels>) {
+fn record(key: &Key, pixels: Option<Pixels>) {
     store().lock().unwrap().record(key, pixels);
 }
 
@@ -101,22 +115,25 @@ pub fn per_file(ext: &str) -> bool {
     )
 }
 /// Icon shared by every item of a kind: one per extension, one for folders.
-pub fn type_key(ext: &str, directory: bool) -> Arc<str> {
-    if directory {
+pub fn type_key(ext: &str, directory: bool) -> Key {
+    Key::Shared(if directory {
         "<folder>".into()
     } else {
         format!(".{}", ext.to_lowercase()).into()
-    }
+    })
 }
 /// Looks up and caches the type icon (by extension only, no disk access). Worker threads only.
-pub fn ensure_type(key: &Arc<str>, directory: bool) {
+pub fn ensure_type(key: &Key, directory: bool) {
+    let Key::Shared(name) = key else {
+        return;
+    };
     if !needs_lookup(key) {
         return;
     }
     let probe = if directory {
         "folder".to_string()
     } else {
-        format!("x{key}")
+        format!("x{name}")
     };
     let attributes = if directory {
         FILE_ATTRIBUTE_DIRECTORY
@@ -125,8 +142,15 @@ pub fn ensure_type(key: &Arc<str>, directory: bool) {
     };
     record(key, shell_icon(&probe, attributes, SHGFI_USEFILEATTRIBUTES));
 }
+pub fn ensure_entry(key: &Key) -> bool {
+    let Key::Path { path, .. } = key else {
+        return false;
+    };
+    ensure_path(key, &crate::shell::shell_path(path))
+}
+
 /// Looks up and caches the icon of one file or drive (reads the file). Worker threads only.
-pub fn ensure_path(key: &Arc<str>, path: &Path) -> bool {
+pub fn ensure_path(key: &Key, path: &Path) -> bool {
     if !needs_lookup(key) {
         return get(key).is_some();
     }
@@ -463,16 +487,24 @@ mod tests {
     #[test]
     fn file_cache_evicts_old_versions_and_preserves_displayed_pixels() {
         let mut cache = Cache::default();
-        let generic: Arc<str> = ".ico".into();
-        let old: Arc<str> = "example.ico\0old".into();
-        let new: Arc<str> = "example.ico\0new".into();
+        let generic = type_key("ico", false);
+        let drive = Key::Shared("<drive C>".into());
+        let path_key = |path: &str, version| Key::Path {
+            path: Arc::new(PathBuf::from(path)),
+            version,
+        };
+        let old = path_key("example.ico", Some((SystemTime::UNIX_EPOCH, 1)));
+        let new = path_key("example.ico", Some((SystemTime::UNIX_EPOCH, 2)));
+        let junction = path_key("GodMode.{ED7BA470-8E54-465E-825C-99712043E01C}", None);
         let pixel = || Pixels::new(SIZE, SIZE);
         cache.record(&generic, Some(pixel()));
+        cache.record(&drive, Some(pixel()));
         cache.record(&old, Some(pixel()));
         let displayed = slint::Image::from_rgba8(cache.get(&old).unwrap().0.clone().unwrap());
         cache.record(&old, Some(pixel()));
-        for index in 1..FILE_LIMIT {
-            cache.record(&format!("file{index}.ico\0version").into(), None);
+        cache.record(&junction, Some(pixel()));
+        for index in 2..FILE_LIMIT {
+            cache.record(&path_key(&format!("file{index}.ico"), None), None);
         }
 
         cache.record(&new, Some(pixel()));
@@ -486,7 +518,8 @@ mod tests {
 
         cache.record(&old, Some(pixel()));
         assert!(cache.get(&old).unwrap().0.is_some());
-        assert!(cache.get("file1.ico\0version").is_none());
+        assert!(cache.get(&junction).is_none());
+        assert!(cache.get(&drive).unwrap().0.is_some());
     }
 
     #[test]
@@ -541,7 +574,10 @@ mod tests {
         let source = Path::new(&std::env::var("SystemRoot").unwrap()).join("system32/notepad.exe");
         let path = dir.join("program.exe");
         std::fs::copy(source, &path).unwrap();
-        let key: Arc<str> = path.to_string_lossy().as_ref().into();
+        let key = Key::Path {
+            path: Arc::new(path.clone()),
+            version: None,
+        };
         ensure_path(&key, &path);
         assert!(get(&key).is_some());
         let shortcut = dir.join("program.lnk");
@@ -556,7 +592,10 @@ mod tests {
                 .Save(PCWSTR(file.as_ptr()), true)
                 .unwrap();
         }
-        let key: Arc<str> = shortcut.to_string_lossy().as_ref().into();
+        let key = Key::Path {
+            path: Arc::new(shortcut.clone()),
+            version: None,
+        };
         ensure_path(&key, &shortcut);
         assert!(get(&key).is_some());
         std::fs::remove_file(&shortcut).expect("icon lookup must not keep the shortcut locked");
@@ -606,12 +645,11 @@ mod tests {
             .join(format!("enyfile-junction-{}", std::process::id()))
             .join("GodMode.{ED7BA470-8E54-465E-825C-99712043E01C}");
         std::fs::create_dir_all(&dir).unwrap();
-        let junction = shell_icon(
-            &dir.to_string_lossy(),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            SHGFI_FLAGS(0),
-        )
-        .unwrap();
+        let (_, rows, _) = crate::listing::read(dir.parent().unwrap(), false, || {}).unwrap();
+        let key = &rows[0].icon;
+        assert!(key.is_path());
+        assert!(ensure_entry(key));
+        let junction = get(key).unwrap();
         let folder =
             shell_icon("folder", FILE_ATTRIBUTE_DIRECTORY, SHGFI_USEFILEATTRIBUTES).unwrap();
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());

@@ -84,7 +84,7 @@ pub struct RowsModel {
     /// Lower-case extension -> name color (Settings > カラー).
     pub ext_colors: RefCell<Arc<HashMap<String, slint::Color>>>,
     pub notify: ModelNotify,
-    pub file_images: RefCell<HashMap<Arc<str>, slint::Image>>,
+    pub file_images: RefCell<HashMap<icons::Key, slint::Image>>,
 }
 impl RowsModel {
     pub fn slot(&self, row: usize) -> Option<Slot> {
@@ -136,10 +136,10 @@ impl RowsModel {
 }
 thread_local! {
     /// Slint images made from icon pixels, once per icon key (UI thread only).
-    static IMAGES: RefCell<HashMap<Arc<str>, slint::Image>> = RefCell::new(HashMap::new());
+    static IMAGES: RefCell<HashMap<icons::Key, slint::Image>> = RefCell::new(HashMap::new());
 }
 /// The shared image for a type or drive icon.
-pub(super) fn icon_image(key: &Arc<str>) -> slint::Image {
+pub(super) fn icon_image(key: &icons::Key) -> slint::Image {
     IMAGES.with(|images| {
         let mut images = images.borrow_mut();
         if let Some(image) = images.get(key) {
@@ -155,7 +155,7 @@ pub(super) fn icon_image(key: &Arc<str>) -> slint::Image {
 }
 impl RowsModel {
     /// Keep displayed images alive independently of eviction from the worker cache.
-    pub fn page_icons(&self) -> Vec<(Arc<str>, Arc<PathBuf>)> {
+    pub fn page_icons(&self) -> Vec<icons::Key> {
         let data = self.data.borrow();
         let start = self.page_start.get();
         let files: Vec<_> = (start..start + self.row_count())
@@ -163,7 +163,7 @@ impl RowsModel {
                 Slot::Entry(i) => data.rows.get(i),
                 _ => None,
             })
-            .filter(|entry| entry.icon != entry.type_icon)
+            .filter(|entry| entry.icon.is_path())
             .collect();
         let keys: HashSet<_> = files.iter().map(|entry| &entry.icon).collect();
         let mut images = self.file_images.borrow_mut();
@@ -171,12 +171,12 @@ impl RowsModel {
         files
             .into_iter()
             .filter(|entry| !images.contains_key(&entry.icon) && icons::needs_lookup(&entry.icon))
-            .map(|entry| (entry.icon.clone(), entry.path.clone()))
+            .map(|entry| entry.icon.clone())
             .collect()
     }
 
     fn entry_icon(&self, entry: &Entry) -> slint::Image {
-        if entry.icon != entry.type_icon {
+        if entry.icon.is_path() {
             let mut images = self.file_images.borrow_mut();
             if let Some(image) = images.get(&entry.icon) {
                 return image.clone();
@@ -274,7 +274,7 @@ impl RowsModel {
     pub fn row_at(&self, row: usize) -> Option<Row> {
         let index = match self.slot(row)? {
             Slot::Parent => {
-                let folder: Arc<str> = icons::type_key("", true);
+                let folder = icons::type_key("", true);
                 return Some(Row {
                     name: "..".into(),
                     size: "[DIR]".into(),

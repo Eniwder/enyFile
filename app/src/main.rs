@@ -192,7 +192,7 @@ fn end_session() {
     let _ = slint::quit_event_loop();
 }
 
-type IconRequest = (Arc<str>, Arc<PathBuf>);
+type IconRequest = icons::Key;
 
 struct Mail {
     icons: Vec<IconRequest>,
@@ -226,13 +226,13 @@ impl Worker {
             let (lock, cv) = &*worker;
             let load_icons = |requests: Vec<IconRequest>| {
                 let mut loaded = false;
-                for (key, path) in requests {
+                for key in requests {
                     let mail = lock.lock().unwrap();
                     if mail.closed || mail.pending.is_some() || !mail.icons.is_empty() {
                         break;
                     }
                     drop(mail);
-                    loaded |= icons::ensure_path(&key, &shell::shell_path(&path));
+                    loaded |= icons::ensure_entry(&key);
                 }
                 !loaded || post(Reply::Icons(pane))
             };
@@ -316,7 +316,7 @@ impl Worker {
                     Arc::new(snapshot)
                 });
                 // Kind icons the Shell failed to give (it can be busy): asked again below.
-                let mut missing: Vec<(Arc<str>, bool)> = match &result {
+                let mut missing: Vec<(icons::Key, bool)> = match &result {
                     Ok(snapshot) => snapshot
                         .unfiltered
                         .as_deref()

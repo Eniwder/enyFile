@@ -342,8 +342,8 @@ mod tests {
             type_name: "".into(),
             directory,
             wide_name: name.encode_utf16().chain(Some(0)).collect(),
-            type_icon: "".into(),
-            icon: "".into(),
+            type_icon: crate::icons::type_key("", directory),
+            icon: crate::icons::type_key("", directory),
         }
     }
     fn folder_changes(
