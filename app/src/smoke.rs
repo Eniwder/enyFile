@@ -7,6 +7,17 @@ use std::{
     process::{Child, Command},
 };
 
+thread_local! {
+    static FAIL_FILE_WORKER_START: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn file_worker_start() -> std::io::Result<()> {
+    if FAIL_FILE_WORKER_START.replace(false) {
+        return Err(std::io::Error::other("smoke worker start failure"));
+    }
+    Ok(())
+}
+
 fn names(c: &Rc<RefCell<Controller>>, p: usize) -> Vec<String> {
     c.borrow()
         .data(p)
@@ -1998,8 +2009,50 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     s.pass("naming blocks close and drops until success or failure");
                 }
                 91 => {
+                    let dir = root.join("worker-start");
+                    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+                    std::fs::write(dir.join("original.txt"), b"original").map_err(|e| e.to_string())?;
+                    ui.invoke_navigate(0, display(&dir).into());
+                }
+                92..=95 => {
+                    if !idle(&c) {
+                        return Ok(false);
+                    }
+                    let row = index(&c, 0, "original.txt")?;
+                    click(&ui, 0, row, false);
+                    let dir = c.borrow().data(0).dir.clone();
+                    expect(selected(&c, 0) == ["original.txt"], "worker failure smoke file selected")?;
+                    let before = names(&c, 0);
+                    FAIL_FILE_WORKER_START.set(true);
+                    match s.step {
+                        92 => ctrl_key(&ui, 0, "v"),
+                        93 => ui.invoke_menu_command(4),
+                        94 => fkey(&ui, 0, slint::platform::Key::Delete),
+                        95 => ui.invoke_menu_command(5),
+                        _ => unreachable!(),
+                    }
+                    let operation = if s.step <= 93 { "貼り付け" } else { "削除" };
+                    let message = ui.get_message();
+                    expect(
+                        ui.get_message_error()
+                            && message.contains(&format!("{operation}できません"))
+                            && message.contains("smoke worker start failure"),
+                        &format!("{operation} startup error is reported: {message}"),
+                    )?;
+                    {
+                        let c = c.borrow();
+                        expect(c.operations == 0 && c.confirming == 0, "operation and confirmation counts are restored")?;
+                    }
+                    expect(names(&c, 0) == before, "failed startup leaves rows unchanged")?;
+                    expect(std::fs::read(dir.join("original.txt")).is_ok_and(|bytes| bytes == b"original"), "failed startup leaves the selected file intact")?;
+                    expect(dnd::destination_available(&ui, 1)?, "drop destination is available after startup failure")?;
+                    if s.step == 95 {
+                        s.pass("paste and delete startup failures recover through keyboard and menu");
+                    }
+                }
+                96 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
-                    expect(!ui.window().is_visible(), "closing is allowed after naming completes")?;
+                    expect(!ui.window().is_visible(), "closing is allowed after file worker startup failures")?;
                     return Err("done".into());
                 }
                 _ => {}

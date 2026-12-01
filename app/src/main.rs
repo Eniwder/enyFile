@@ -2138,7 +2138,17 @@ impl Controller {
         let dir = dir.unwrap_or_else(|| data.dir.clone());
         self.operations += 1;
         self.message(format!("貼り付け中 → {}", shown(&dir)));
-        std::thread::spawn(move || paste_job(p, dir));
+        let fallback_dir = dir.clone();
+        let worker = smoke::file_worker_start()
+            .and_then(|()| std::thread::Builder::new().spawn(move || paste_job(p, dir)));
+        if let Err(error) = worker {
+            self.handle(Reply::Pasted(
+                p,
+                fallback_dir,
+                HashSet::new(),
+                Err(error.to_string()),
+            ));
+        }
     }
     fn ask(&mut self, p: usize, question: paste::Question, reply: AnswerTx) {
         self.asking.push_back((p, question, reply));
@@ -2258,16 +2268,21 @@ impl Controller {
         ));
         self.operations += 1;
         self.confirming += 1;
-        std::thread::spawn(move || {
-            use std::sync::atomic::{AtomicBool, Ordering};
-            let answered = Arc::new(AtomicBool::new(false));
-            let yes = answered.clone();
-            let result = shell::delete(&paths, permanent, move || {
-                yes.store(true, Ordering::Relaxed);
-                post(Reply::Deleting);
-            });
-            post(Reply::Deleted(result, answered.load(Ordering::Relaxed)))
+        let worker = smoke::file_worker_start().and_then(|()| {
+            std::thread::Builder::new().spawn(move || {
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let answered = Arc::new(AtomicBool::new(false));
+                let yes = answered.clone();
+                let result = shell::delete(&paths, permanent, move || {
+                    yes.store(true, Ordering::Relaxed);
+                    post(Reply::Deleting);
+                });
+                post(Reply::Deleted(result, answered.load(Ordering::Relaxed)))
+            })
         });
+        if let Err(error) = worker {
+            self.handle(Reply::Deleted(Err(error.to_string()), false));
+        }
     }
     fn key(&mut self, p: usize, event: slint::language::KeyEvent) -> bool {
         self.active(p);
