@@ -95,7 +95,7 @@ struct Naming {
     taken: HashSet<String>,
 }
 struct DeleteChanges {
-    folders: HashSet<PathBuf>,
+    changed: ChangedFolders,
     search_root: Option<PathBuf>,
 }
 enum Reply {
@@ -1242,8 +1242,7 @@ impl Controller {
         }
     }
     /// The panel header: the CLI, what the agent may write, and the run's state.
-    /// Reloads the shown folders after our own operation: change notifications never arrive
-    /// on some shares (WSL's \\wsl$), so the watch alone would leave deleted items listed.
+    /// Reloads the shown folders when the affected folders are unknown or watches were lost.
     fn refresh_shown(&mut self, except: Option<usize>) {
         self.refresh_visible(except, false);
     }
@@ -1413,11 +1412,11 @@ impl Controller {
                 // Even a cancelled or failed Shell operation may have deleted some items.
                 if let Some(changes) = changes {
                     self.invalidate_searches(
-                        changes.folders.iter().map(PathBuf::as_path),
+                        changes.changed.folders.iter().map(PathBuf::as_path),
                         changes.search_root.as_deref(),
                     );
+                    self.refresh_changed_folders(&changes.changed, |_, _, _| Mode::Automatic);
                 }
-                self.refresh_shown(None);
             }
             Reply::Icons(p) => self.repaint(p),
             Reply::Drives(_) if self.demo => {}
@@ -2362,12 +2361,15 @@ impl Controller {
             self.message("項目が選択されていません");
             return;
         }
-        let changes = DeleteChanges {
-            folders: paths
-                .iter()
-                .filter_map(|path| path.parent())
-                .map(Path::to_path_buf)
-                .collect(),
+        let mut changes = DeleteChanges {
+            changed: ChangedFolders {
+                folders: paths
+                    .iter()
+                    .filter_map(|path| path.parent())
+                    .map(Path::to_path_buf)
+                    .collect(),
+                ..Default::default()
+            },
             search_root: self.panes[p].found.as_ref().map(|found| found.root.clone()),
         };
         let panes: Vec<_> = self
@@ -2397,6 +2399,7 @@ impl Controller {
         let worker = smoke::file_worker_start().and_then(|()| {
             std::thread::Builder::new().spawn(move || {
                 use std::sync::atomic::{AtomicBool, Ordering};
+                changes.changed.resolve_folders();
                 let answered = Arc::new(AtomicBool::new(false));
                 let yes = answered.clone();
                 let result = shell::delete(&paths, permanent, move || {

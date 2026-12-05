@@ -88,6 +88,26 @@ fn idle(c: &Rc<RefCell<Controller>>) -> bool {
             p.pending.is_none() && !p.stale && !p.model.data.borrow().dir.as_os_str().is_empty()
         })
 }
+fn complete_delete(
+    c: &mut Controller,
+    folders: impl IntoIterator<Item = PathBuf>,
+    search_root: Option<PathBuf>,
+    result: Result<bool, String>,
+) {
+    c.operations += 1;
+    c.confirming += 1;
+    c.handle(Reply::Deleted {
+        changes: Some(DeleteChanges {
+            changed: ChangedFolders {
+                folders: folders.into_iter().collect(),
+                ..Default::default()
+            },
+            search_root,
+        }),
+        result,
+        answered: false,
+    });
+}
 fn check_naming_in_progress(ui: &App, c: &Rc<RefCell<Controller>>) -> Result<(), String> {
     expect(
         c.borrow().operations == 1,
@@ -2482,7 +2502,10 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                             expect(found(&c) == ["item-keep.txt", "nested\\item-delete.txt"], "both files are indexed before deletion")?;
                             let mut c = c.borrow_mut();
                             let changes = DeleteChanges {
-                                folders: HashSet::from([tree.join("nested"), tree.clone()]),
+                                changed: ChangedFolders {
+                                    folders: HashSet::from([tree.join("nested"), tree.clone()]),
+                                    ..Default::default()
+                                },
                                 search_root: Some(tree.clone()),
                             };
                             c.operations += 1;
@@ -2776,13 +2799,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(c.panes[2].finder.as_ref().is_some_and(|f| f.id == s.session), "a sibling folder with the same path prefix keeps its search index")?;
                     let dir = c.data(1).dir.clone();
                     std::fs::remove_file(dir.join("item-delete.txt")).map_err(|e| e.to_string())?;
-                    c.operations += 1;
-                    c.confirming += 1;
-                    c.handle(Reply::Deleted {
-                        changes: Some(DeleteChanges { folders: HashSet::from([dir]), search_root: None }),
-                        result: Ok(true),
-                        answered: false,
-                    });
+                    complete_delete(&mut c, [dir], None, Ok(true));
                 }
                 194 => {
                     if !searched(&c, "item-?*") { return Ok(false); }
@@ -2967,6 +2984,111 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     s.pass("naming reloads an in-flight listing and leaves completed navigation alone");
                 }
                 212 => {
+                    let tree = root.join("delete-listings");
+                    for folder in ["a", "b", "unrelated"] {
+                        let dir = tree.join(folder);
+                        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                        for name in ["delete.txt", "keep.txt"] {
+                            std::fs::write(dir.join(name), name).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    let mut c = c.borrow_mut();
+                    c.set_layout(4, false);
+                    for (p, dir) in [tree.clone(), tree.join("a"), tree.join("a"), tree.join("b")].into_iter().enumerate() {
+                        c.navigate(p, dir, Mode::New(None));
+                    }
+                }
+                213 => {
+                    if !idle(&c) { return Ok(false); }
+                    c.borrow_mut().search_tree(0, "delete*");
+                }
+                214 => {
+                    if !searched(&c, "delete*") { return Ok(false); }
+                    expect(found(&c).len() == 3, "search indexes all three folders before deletion")?;
+                    let mut c = c.borrow_mut();
+                    c.set_layout(2, false);
+                    for pane in &mut c.panes {
+                        pane.watch = None;
+                    }
+                    let a = c.data(1);
+                    let b = c.data(3);
+                    let tree = c.panes[0].found.as_ref().unwrap().root.clone();
+                    c.navigate(1, a.dir.clone(), Mode::Refresh);
+                    c.panes[1].generation += 1;
+                    let pending = c.panes[1].generation;
+                    for data in [&a, &b] {
+                        std::fs::remove_file(data.dir.join("delete.txt")).map_err(|e| e.to_string())?;
+                    }
+                    complete_delete(&mut c, [a.dir.clone(), b.dir.clone()], Some(tree), Ok(false));
+                    expect(c.panes[1].generation == pending && c.panes[1].stale, "deletion schedules a follow-up for the in-flight listing")?;
+                    c.complete(1, pending, Ok(a));
+                }
+                215 => {
+                    if !idle(&c) || !searched(&c, "delete*") { return Ok(false); }
+                    expect(found(&c) == ["unrelated\\delete.txt"], "both deleted search rows disappear and the query is preserved")?;
+                    c.borrow_mut().set_layout(4, false);
+                    for p in 1..4 {
+                        expect(names(&c, p) == ["keep.txt"], "visible and formerly hidden matching panes show the deletion")?;
+                    }
+                    s.pass("deletion refreshes shared and hidden listings from multiple search result parents without watchers");
+                    let tree = root.join("delete-listings");
+                    let mut c = c.borrow_mut();
+                    c.navigate(0, tree.join("a"), Mode::New(None));
+                    c.navigate(3, tree.join("unrelated"), Mode::New(None));
+                }
+                216 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    for pane in &mut c.panes {
+                        pane.watch = None;
+                    }
+                    let dir = c.data(0).dir.clone();
+                    let other = c.data(3);
+                    c.navigate(1, other.dir.clone(), Mode::New(None));
+                    c.panes[1].generation += 1;
+                    let moving = c.panes[1].generation;
+                    let unrelated = c.panes[3].generation;
+                    std::fs::remove_file(dir.join("keep.txt")).map_err(|e| e.to_string())?;
+                    complete_delete(&mut c, [dir], None, Err("forced partial delete error".into()));
+                    expect(c.panes[1].generation == moving && !c.panes[1].stale, "late deletion does not alter navigation away")?;
+                    expect(c.panes[3].generation == unrelated && c.panes[3].pending.is_none(), "unrelated listing receives no request")?;
+                    c.complete(1, moving, Ok(other));
+                }
+                217 => {
+                    if !idle(&c) { return Ok(false); }
+                    for p in [0, 2] {
+                        expect(names(&c, p).is_empty(), "partial deletion before failure updates affected listings")?;
+                    }
+                    expect(c.borrow().data(1).dir == c.borrow().data(3).dir, "late deletion leaves the destination displayed")?;
+                    expect(ui.get_message_error() && ui.get_message().contains("forced partial delete error"), "successful reloads preserve the delete error")?;
+                    s.pass("partial deletion on error refreshes only affected folders and preserves navigation and the error");
+                    let mut c = c.borrow_mut();
+                    c.active(1);
+                    c.active(0);
+                    c.toggle_compare();
+                    c.refresh_compare();
+                    let before = [c.data(0), c.data(1)];
+                    let generations = [0, 1].map(|p| {
+                        c.panes[p].watch = None;
+                        c.panes[p].generation += 1;
+                        c.panes[p].generation
+                    });
+                    c.complete(0, generations[0], Ok(before[0].clone()));
+                    c.panes[3].watch = None;
+                    let dir = before[1].dir.clone();
+                    std::fs::remove_file(dir.join("delete.txt")).map_err(|e| e.to_string())?;
+                    complete_delete(&mut c, [dir], None, Ok(true));
+                    expect(!c.panes[0].stale && c.panes[1].stale && [0, 1].map(|p| c.panes[p].generation) == generations, "partial cancellation preserves both comparison reads and marks only the changed side")?;
+                    c.complete(1, generations[1], Ok(before[1].clone()));
+                }
+                218 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(c.borrow().panes[..2].iter().all(|p| p.model.compare.borrow().is_some()), "comparison realigns both panes after the follow-up")?;
+                    expect(compared(&c, 1) == ["keep.txt"] && names(&c, 3) == ["keep.txt"], "comparison and the shared listing show partial deletion")?;
+                    expect(ui.get_message().contains("中止"), "the cancellation notification survives the reload")?;
+                    s.pass("deletion with cancellation preserves staged comparison and realigns the updated panes");
+                }
+                219 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());
