@@ -2366,6 +2366,88 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     }
                 }
                 145 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    let left = root.join("paste-refresh-left");
+                    let right = root.join("paste-refresh-right");
+                    for dir in [&left, &right] {
+                        std::fs::create_dir(dir).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(left.join("keep.txt"), "keep").map_err(|e| e.to_string())?;
+                    c.navigate(0, left, Mode::New(None));
+                    c.navigate(1, right, Mode::New(None));
+                }
+                146 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    let before = c.data(0);
+                    let dir = before.dir.clone();
+                    c.panes[0].watch = None;
+                    c.navigate(0, dir.clone(), Mode::Refresh);
+                    // Deliver the pre-paste snapshot ourselves so the race is deterministic.
+                    c.panes[0].generation += 1;
+                    let generation = c.panes[0].generation;
+                    std::fs::write(dir.join("partial.txt"), "copied").map_err(|e| e.to_string())?;
+                    c.operations += 1;
+                    c.handle(Reply::Pasted(0, dir, HashSet::from(["partial.txt".into()]), Ok(PasteOutcome {
+                        aborted: true,
+                        ..Default::default()
+                    })));
+                    expect(c.panes[0].stale && c.panes[0].generation == generation, "partial paste marks the running read stale")?;
+                    c.complete(0, generation, Ok(before));
+                }
+                147 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(names(&c, 0).contains(&"partial.txt".into()), "partial paste appears without change notifications")?;
+                    expect(!selected(&c, 0).contains(&"partial.txt".into()), "the follow-up refresh does not auto-select the pasted file")?;
+                    let mut c = c.borrow_mut();
+                    let dir = c.data(0).dir.clone();
+                    c.navigate(0, root.join("refresh-destination"), Mode::New(None));
+                    let generation = c.panes[0].generation;
+                    c.operations += 1;
+                    c.handle(Reply::Pasted(0, dir, HashSet::new(), Ok(PasteOutcome::default())));
+                    expect(!c.panes[0].stale && c.panes[0].generation == generation, "paste into the old folder leaves navigation alone")?;
+                }
+                148 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    let generation = c.panes[0].generation;
+                    expect(c.data(0).dir == root.join("refresh-destination"), "navigation reaches the new folder")?;
+                    c.operations += 1;
+                    c.handle(Reply::Pasted(0, root.join("paste-refresh-left"), HashSet::new(), Ok(PasteOutcome::default())));
+                    expect(c.panes[0].generation == generation, "paste into the old folder does not reload the new folder")?;
+                    c.navigate(0, root.join("paste-refresh-left"), Mode::New(None));
+                }
+                149 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    let before = [c.data(0), c.data(1)];
+                    c.active(1);
+                    c.active(0);
+                    c.toggle_compare();
+                    c.refresh_compare();
+                    let generations = [0, 1].map(|p| {
+                        c.panes[p].watch = None;
+                        c.panes[p].generation += 1;
+                        c.panes[p].generation
+                    });
+                    c.complete(0, generations[0], Ok(before[0].clone()));
+                    let dir = before[0].dir.clone();
+                    std::fs::write(dir.join("compared-paste.txt"), "copied").map_err(|e| e.to_string())?;
+                    std::fs::write(before[1].dir.join("other-side.txt"), "other").map_err(|e| e.to_string())?;
+                    let (right_dir, rows, _) = listing::read(&before[1].dir, false, || {})?;
+                    let right = Arc::new(Snapshot::new(right_dir, rows, None));
+                    c.operations += 1;
+                    c.handle(Reply::Pasted(0, dir, HashSet::from(["compared-paste.txt".into()]), Ok(PasteOutcome::default())));
+                    expect(c.panes[0].stale && c.panes[1].generation == generations[1], "paste preserves the staged two-sided refresh")?;
+                    c.complete(1, generations[1], Ok(right));
+                }
+                150 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(compared(&c, 0).contains(&"compared-paste.txt".into()) && compared(&c, 1).contains(&"other-side.txt".into()), "comparison keeps both refresh results and picks up the paste")?;
+                    s.pass("paste refreshes without notifications, preserves navigation, and updates comparison");
+                }
+                151 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

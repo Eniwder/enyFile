@@ -429,10 +429,11 @@ struct Pane {
     /// Navigation intent only; refreshes and sorts must not invalidate a Shell lookup.
     navigation: u64,
     pending: Option<Mode>,
+    pending_path: PathBuf,
     /// The worker's order can differ after a comparison ends during a read.
     pending_order: (usize, bool),
     listing_progress: Arc<Mutex<Instant>>,
-    /// A change notification arrived while a listing was in flight.
+    /// The in-flight listing may predate a change to its folder.
     stale: bool,
     watch: Option<shell::Watch>,
     busy: slint::Timer,
@@ -1020,6 +1021,9 @@ impl Controller {
             self.cancel_compare_refresh();
         }
         let pane = &mut self.panes[p];
+        if pane.pending_path != path {
+            pane.stale = false;
+        }
         if matches!(
             mode,
             Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_)
@@ -1048,6 +1052,7 @@ impl Controller {
         let pane = &mut self.panes[p];
         pane.generation += 1;
         pane.pending = Some(mode);
+        pane.pending_path.clone_from(&path);
         pane.pending_order = (pane.column, pane.descending);
         pane.listing_progress = Arc::new(Mutex::new(Instant::now()));
         pane.worker.submit(Job {
@@ -1332,16 +1337,20 @@ impl Controller {
                     }
                     Err(e) => self.fail(format!("貼り付けできません: {e}")),
                 }
-                if self.data(p).dir == dir
-                    && self.panes[p].pending.is_none()
-                    && self.panes[p].found.is_none()
-                {
-                    let mode = if targets.is_empty() {
-                        Mode::Refresh
-                    } else {
-                        Mode::Pasted(Arc::new(targets))
-                    };
-                    self.navigate(p, dir, mode);
+                let pane = &mut self.panes[p];
+                if pane.found.is_none() {
+                    if pane.pending.is_some() {
+                        if pane.pending_path == dir {
+                            pane.stale = true;
+                        }
+                    } else if self.data(p).dir == dir {
+                        let mode = if targets.is_empty() {
+                            Mode::Refresh
+                        } else {
+                            Mode::Pasted(Arc::new(targets))
+                        };
+                        self.navigate(p, dir, mode);
+                    }
                 }
                 // The moved items' source folder.
                 if moved {
@@ -3114,6 +3123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         generation: 0,
         navigation: 0,
         pending: None,
+        pending_path: PathBuf::new(),
         pending_order: (0, false),
         stale: false,
         watch: None,
