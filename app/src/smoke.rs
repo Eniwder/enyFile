@@ -2634,8 +2634,8 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     if !idle(&c) { return Ok(false); }
                     let mut c = c.borrow_mut();
                     let dst = c.data(1).dir.clone();
-                    for p in 0..3 {
-                        c.panes[p].watch = None;
+                    for pane in &mut c.panes[..3] {
+                        pane.watch = None;
                     }
                     if std::env::var_os("ENYFILE_SMOKE_REFRESH_ONLY").is_none() {
                         let src = c.data(0).dir.join("copy.txt");
@@ -2665,8 +2665,8 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         expect(ui.get_message_error() && ui.get_message().contains("forced partial move error"), "refresh preserves the paste error")?;
                     }
                     let mut c = c.borrow_mut();
-                    for p in 0..3 {
-                        c.panes[p].watch = None;
+                    for pane in &mut c.panes[..3] {
+                        pane.watch = None;
                     }
                     let src = c.data(0).dir.clone();
                     let dst = c.data(1).dir.clone();
@@ -2861,8 +2861,8 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                             if case == 2 && !searched(&c, "*.txt") { return Ok(false); }
                             click(&ui, 1, index(&c, 1, "keep.txt")?, false);
                             let mut c = c.borrow_mut();
-                            for p in 0..2 {
-                                c.panes[p].watch = None;
+                            for pane in &mut c.panes[..2] {
+                                pane.watch = None;
                             }
                             let kind = if case == 1 {
                                 NameKind::NewFile
