@@ -40,7 +40,9 @@ cargo test --release --locked --manifest-path app/Cargo.toml   # 単体テスト
 .\app\Check.ps1 -NoBuild                              # 再ビルドを省略
 ```
 
-CI と `Check.ps1` は整形チェックと Clippy も実行し、Clippy の警告をエラーとして扱う。`-NoBuild` でもこの検査は実行する。
+CI と `Check.ps1` は整形チェックと Clippy も実行し、Clippy の警告をエラーとして扱う。依存解決にはコミット済みのロックファイルを使う。`-NoBuild` でも整形・Clippy・単体テストは実行する。
+
+変更後にランチャーで確認する場合は、`app/target/release/enyfile.exe` から起動したプロセスだけを終了し、通常のターゲットディレクトリで release ビルドを行う。実行中の同じ exe があるとランチャーはビルドを省略する。
 
 `Check.ps1` の成功条件は終了コードとログ末尾の `PASS all`。スモークのデータは `app/data/` に作成し、次回実行時に削除する。ログは実行ごとに `results/app-smoke-<ID>.txt` に保存し、実行後にパスを表示する。
 
@@ -63,11 +65,21 @@ git push origin v0.1.1
 
 [CI](../.github/workflows/ci.yml) は変更を検査する。タグを起点とする [Release](../.github/workflows/release.yml) がバージョンを照合し、検査・ビルド・パッケージ作成・公開を行う。
 
+リリースの報告時点はタグの push 成功時。依頼に「CIは無視でいい」とある場合もタグを push し、Actions の完了待ちは省く。ローカルでの配布用ビルドや ZIP・SHA-256 の作成、手動公開は個別に依頼された場合に行う。
+
 ## 実装の入口と設計判断
 
 UI と操作の入口は [ui.slint](src/ui.slint)、イベントの配線は [callbacks.rs](src/callbacks.rs)、UI スレッド上の状態と起動時の組み立ては [main.rs](src/main.rs) を参照。主要な I/O はワーカーで実行し、結果をイベントループに戻す。ネットワーク I/O で片方のペインが待つ間も、もう片方を操作できるようにするため。設定保存の例外は上記を参照。
 
 ファイル操作の検証と Windows API の制約は [安全性のメモ](../docs/SAFETY.md)、OLE の設計と検証は [D&D](../docs/DND.md)、フォント依存の保守は [vendoring の記録](vendor/README.md) を参照。
+
+依存を追加するときは、ロックファイル、ライセンスと取得元の [CI 検査](deny.toml)、フォルダ内ツールチェーンでのオフライン利用を確認する。
+
+### エージェント連携の境界
+
+CLI の起動引数と初回・継続時のプロンプトは [agent.rs](src/agent.rs) と同ファイルの `command_lines`、`prompt_has_context_and_memory_once` を参照。任意のフォルダを起点にするため、そこに置かれたプロジェクト指示を読み込まない設定を全モードで渡す。フォルダ名・ファイル内容・コマンド出力はデータとして扱うようプロンプトで指示する。書き込み範囲の強制は CLI の Windows サンドボックスに依存する。引数テストは設定の退行を検出できるが、CLI 側の実効権限を検証するには対応する Windows 環境が必要。
+
+標準・拡張ではアプリ、設定、CLI の起動元をファイル操作から保護し、子プロセスをジョブに割り当ててから実行を再開する。割り当て前に起動した子孫が中断時に残る競合を避けるため。配布用 [メモリ](agent/memory.md) の削除方針はサンドボックス内でごみ箱指定が完全削除になる場合に備えた運用上の指示。モードごとの利用者向けの保証と制約は [マニュアル](../docs/MANUAL.md) を参照。
 
 ### ペイン比較の変更監視
 
