@@ -2393,7 +2393,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let generation = c.panes[0].generation;
                     std::fs::write(dir.join("partial.txt"), "copied").map_err(|e| e.to_string())?;
                     c.operations += 1;
-                    let mut changes = PasteChanges::default();
+                    let mut changes = ChangedFolders::default();
                     changes.include(&dir);
                     c.handle(Reply::Pasted(0, dir, HashSet::from(["partial.txt".into()]), changes, Ok(PasteOutcome {
                         aborted: true,
@@ -2411,7 +2411,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.navigate(0, root.join("refresh-destination"), Mode::New(None));
                     let generation = c.panes[0].generation;
                     c.operations += 1;
-                    let mut changes = PasteChanges::default();
+                    let mut changes = ChangedFolders::default();
                     changes.include(&dir);
                     c.handle(Reply::Pasted(0, dir, HashSet::new(), changes, Ok(PasteOutcome::default())));
                     expect(!c.panes[0].stale && c.panes[0].generation == generation, "paste into the old folder leaves navigation alone")?;
@@ -2423,7 +2423,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(c.data(0).dir == root.join("refresh-destination"), "navigation reaches the new folder")?;
                     c.operations += 1;
                     let dir = root.join("paste-refresh-left");
-                    let mut changes = PasteChanges::default();
+                    let mut changes = ChangedFolders::default();
                     changes.include(&dir);
                     c.handle(Reply::Pasted(0, dir, HashSet::new(), changes, Ok(PasteOutcome::default())));
                     expect(c.panes[0].generation == generation, "paste into the old folder does not reload the new folder")?;
@@ -2449,7 +2449,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let (right_dir, rows, _) = listing::read(&before[1].dir, false, || {})?;
                     let right = Arc::new(Snapshot::new(right_dir, rows, None));
                     c.operations += 1;
-                    let mut changes = PasteChanges::default();
+                    let mut changes = ChangedFolders::default();
                     changes.include(&dir);
                     c.handle(Reply::Pasted(0, dir, HashSet::from(["compared-paste.txt".into()]), changes, Ok(PasteOutcome::default())));
                     expect(c.panes[0].stale && c.panes[1].generation == generations[1], "paste preserves the staged two-sided refresh")?;
@@ -2623,7 +2623,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         }));
                     } else {
                         std::fs::write(dst.join("copy.txt"), "copied").map_err(|e| e.to_string())?;
-                        let mut changes = PasteChanges::default();
+                        let mut changes = ChangedFolders::default();
                         changes.include(&dst);
                         c.operations += 1;
                         c.handle(Reply::Pasted(0, dst, HashSet::from(["copy.txt".into()]), changes, Ok(PasteOutcome::default())));
@@ -2649,7 +2649,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let dst = c.data(1).dir.clone();
                     let name = if s.step == 180 { "move-error.txt" } else { "move-cancel.txt" };
                     std::fs::rename(src.join(name), dst.join(name)).map_err(|e| e.to_string())?;
-                    let mut changes = PasteChanges::default();
+                    let mut changes = ChangedFolders::default();
                     changes.include(&src);
                     changes.include(&dst);
                     let result = if s.step == 180 {
@@ -2791,7 +2791,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let src = c.data(1).dir.clone();
                     let dst = c.data(2).dir.clone();
                     std::fs::rename(src.join("item-move.txt"), dst.join("item-move.txt")).map_err(|e| e.to_string())?;
-                    let mut changes = PasteChanges::default();
+                    let mut changes = ChangedFolders::default();
                     changes.include(src.parent().unwrap());
                     changes.include(&src);
                     changes.include(&dst);
@@ -2809,7 +2809,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.close_found(0);
                     let dst = c.data(1).dir.clone();
                     std::fs::write(dst.join("item-copy.txt"), "copy").map_err(|e| e.to_string())?;
-                    let mut changes = PasteChanges::default();
+                    let mut changes = ChangedFolders::default();
                     changes.include(&dst);
                     c.operations += 1;
                     c.handle(Reply::Pasted(1, dst, HashSet::from(["item-copy.txt".into()]), changes, Ok(PasteOutcome::default())));
@@ -2819,7 +2819,154 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(c.borrow().panes[0].found.is_none() && c.borrow().panes[0].finder.is_none(), "a paste completion does not reopen a closed search")?;
                     s.pass("other panes' rename, deletion and partial move refresh only related search indexes and preserve current queries and closed searches");
                 }
-                197 => {
+                197..=205 => {
+                    let case = (s.step - 197) / 3;
+                    let base = root.join(format!("naming-shared-{case}"));
+                    let dir = if case == 2 { base.join("nested") } else { base.clone() };
+                    let target = if case == 1 { "created.txt" } else { "renamed.txt" };
+                    match (s.step - 197) % 3 {
+                        0 => {
+                            if !idle(&c) { return Ok(false); }
+                            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                            for name in ["keep.txt", "old.txt"] {
+                                std::fs::write(dir.join(name), name).map_err(|e| e.to_string())?;
+                            }
+                            let mut c = c.borrow_mut();
+                            c.navigate(0, base, Mode::New(None));
+                            c.navigate(1, dir, Mode::New(None));
+                        }
+                        1 => {
+                            if !idle(&c) { return Ok(false); }
+                            if case == 2 && c.borrow().panes[0].found.is_none() {
+                                c.borrow_mut().search_tree(0, "*.txt");
+                                return Ok(false);
+                            }
+                            if case == 2 && !searched(&c, "*.txt") { return Ok(false); }
+                            click(&ui, 1, index(&c, 1, "keep.txt")?, false);
+                            let mut c = c.borrow_mut();
+                            for p in 0..2 {
+                                c.panes[p].watch = None;
+                            }
+                            let kind = if case == 1 {
+                                NameKind::NewFile
+                            } else {
+                                NameKind::Rename(dir.join("old.txt"))
+                            };
+                            c.open_name(0, kind);
+                            c.name_done(true, target.into());
+                        }
+                        _ => {
+                            if !idle(&c) || (case == 2 && !searched(&c, "*.txt")) {
+                                return Ok(false);
+                            }
+                            for p in 0..2 {
+                                expect(names(&c, p).contains(&target.into()), "naming updates both panes without watch notifications")?;
+                                expect(names(&c, p).contains(&"old.txt".into()) == (case == 1), "naming shows the current directory contents")?;
+                            }
+                            expect(selected(&c, 1) == ["keep.txt"], "naming preserves the other pane's selection")?;
+                            if case != 2 {
+                                expect(selected(&c, 0) == [target], "naming selects the result in the initiating pane")?;
+                            }
+                            if case == 2 {
+                                s.pass("rename and creation update shared listings without watches, including rename from search");
+                            }
+                        }
+                    }
+                }
+                206 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    c.close_found(0);
+                    c.navigate(0, root.join("naming-shared-2/nested"), Mode::New(None));
+                    let other = root.join("refresh-destination");
+                    c.navigate(1, other, Mode::New(None));
+                }
+                207 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    let before = [c.data(0), c.data(1)];
+                    c.active(1);
+                    c.active(0);
+                    c.toggle_compare();
+                    c.refresh_compare();
+                    let generations = [0, 1].map(|p| {
+                        c.panes[p].watch = None;
+                        c.panes[p].generation += 1;
+                        c.panes[p].generation
+                    });
+                    c.complete(0, generations[0], Ok(before[0].clone()));
+                    let dir = before[0].dir.clone();
+                    let target = dir.join("compared-made.txt");
+                    std::fs::write(&target, "created").map_err(|e| e.to_string())?;
+                    let mut changes = ChangedFolders::default();
+                    changes.include(&dir);
+                    c.operations += 1;
+                    c.handle(Reply::Made(0, dir, None, Ok((Arc::new(target), changes))));
+                    expect(c.panes[0].stale && [0, 1].map(|p| c.panes[p].generation) == generations, "naming preserves both staged comparison reads")?;
+                    c.complete(1, generations[1], Ok(before[1].clone()));
+                }
+                208 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(compared(&c, 0).contains(&"compared-made.txt".into()), "comparison picks up naming after the staged reads")?;
+                    let mut c = c.borrow_mut();
+                    c.end_compare(None);
+                    let dir = c.data(0).dir.clone();
+                    let other = c.data(1).dir.clone();
+                    c.navigate(0, other, Mode::New(None));
+                    let generation = c.panes[0].generation;
+                    let target = dir.join("late-made.txt");
+                    std::fs::write(&target, "created").map_err(|e| e.to_string())?;
+                    let mut changes = ChangedFolders::default();
+                    changes.include(&dir);
+                    c.operations += 1;
+                    c.handle(Reply::Made(0, dir, None, Ok((Arc::new(target), changes))));
+                    expect(c.panes[0].generation == generation && !c.panes[0].stale, "naming leaves navigation to another folder alone")?;
+                }
+                209 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(!names(&c, 0).contains(&"late-made.txt".into()), "late naming does not restore the old folder")?;
+                    let mut c = c.borrow_mut();
+                    let dir = c.data(0).dir.clone();
+                    let generations = [0, 1].map(|p| c.panes[p].generation);
+                    c.operations += 1;
+                    c.handle(Reply::Made(0, dir, None, Err("forced naming failure".into())));
+                    expect([0, 1].map(|p| c.panes[p].generation) == generations, "failed naming does not reload either pane")?;
+                    s.pass("naming preserves staged comparison and navigation and skips reload on failure");
+                }
+                210 => {
+                    let mut c = c.borrow_mut();
+                    let dir = root.join("naming-shared-2/nested");
+                    let mut changes = ChangedFolders::default();
+                    changes.include(&dir);
+                    let generations = [0, 1].map(|p| c.panes[p].generation);
+                    c.operations += 1;
+                    c.handle(Reply::Made(0, dir.clone(), None, Ok((Arc::new(dir.join("late-made.txt")), changes))));
+                    expect([0, 1].map(|p| c.panes[p].generation) == generations, "naming leaves panels alone after navigation completed")?;
+
+                    let before = c.data(1);
+                    let dir = before.dir.clone();
+                    c.panes[0].watch = None;
+                    c.panes[1].watch = None;
+                    c.navigate(1, dir.clone(), Mode::Refresh);
+                    c.panes[1].generation += 1;
+                    let generation = c.panes[1].generation;
+                    let target = dir.join("pending-made.txt");
+                    std::fs::write(&target, "created").map_err(|e| e.to_string())?;
+                    let mut changes = ChangedFolders::default();
+                    changes.include(&dir);
+                    c.operations += 1;
+                    c.handle(Reply::Made(0, dir, None, Ok((Arc::new(target), changes))));
+                    expect(c.panes[1].stale && c.panes[1].generation == generation, "naming marks an in-flight listing stale")?;
+                    c.complete(1, generation, Ok(before));
+                }
+                211 => {
+                    if !idle(&c) { return Ok(false); }
+                    for p in 0..2 {
+                        expect(names(&c, p).contains(&"pending-made.txt".into()), "naming is visible after a stale listing reloads")?;
+                    }
+                    s.pass("naming reloads an in-flight listing and leaves completed navigation alone");
+                }
+                212 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

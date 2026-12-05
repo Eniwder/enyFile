@@ -104,7 +104,12 @@ enum Reply {
     Drives(Arc<Vec<Drive>>),
     Menu(ctxmenu::Response),
     /// Rename or creation done: (pane, folder, originating search root, result path).
-    Made(usize, PathBuf, Option<PathBuf>, Result<PathBuf, String>),
+    Made(
+        usize,
+        PathBuf,
+        Option<PathBuf>,
+        Result<(Arc<PathBuf>, ChangedFolders), String>,
+    ),
     Listing(usize, u64, Result<Arc<Snapshot>, String>),
     AutomaticSkipped(usize, u64, String),
     Changed(usize, PathBuf),
@@ -115,7 +120,7 @@ enum Reply {
         usize,
         PathBuf,
         HashSet<OsString>,
-        PasteChanges,
+        ChangedFolders,
         Result<PasteOutcome, String>,
     ),
     Ask(usize, paste::Question, AnswerTx),
@@ -1263,6 +1268,38 @@ impl Controller {
             self.navigate(p, dir, mode);
         }
     }
+    fn refresh_changed_folders(
+        &mut self,
+        changes: &ChangedFolders,
+        mode: impl Fn(usize, &Path, &Pane) -> Mode,
+    ) {
+        let visible = self.visible();
+        for p in 0..self.panes.len() {
+            let pane = &self.panes[p];
+            if pane.found.is_some() {
+                continue;
+            }
+            let data = pane.model.data.borrow();
+            let folder = if pane.pending.is_some() {
+                &pane.pending_path
+            } else {
+                &data.dir
+            };
+            if folder.as_os_str().is_empty()
+                || !(changes.affects(folder) || (changes.unknown_sources && p < visible))
+            {
+                continue;
+            }
+            let mode = mode(p, folder, pane);
+            let folder = folder.clone();
+            drop(data);
+            if matches!(mode, Mode::Made(_)) {
+                self.navigate(p, folder, mode);
+            } else {
+                self.reload_or_mark_stale(p, folder, mode);
+            }
+        }
+    }
     fn resumed(&mut self) {
         self.render_rebuild.request("system resume");
         recovery::record(
@@ -1348,33 +1385,15 @@ impl Controller {
                 }
                 self.invalidate_searches(changes.folders.iter().map(PathBuf::as_path), None);
                 let targets = Arc::new(targets);
-                let visible = self.visible();
-                for pane_index in 0..self.panes.len() {
-                    let data = self.data(pane_index);
-                    let pane = &self.panes[pane_index];
-                    if pane.found.is_some() {
-                        continue;
-                    }
-                    let folder = if pane.pending.is_some() {
-                        &pane.pending_path
-                    } else {
-                        &data.dir
-                    };
-                    if folder.as_os_str().is_empty()
-                        || !(changes.affects(folder)
-                            || (changes.unknown_sources && pane_index < visible))
-                    {
-                        continue;
-                    }
-                    let mode = if pane_index == p && *folder == dir && !targets.is_empty() {
+                self.refresh_changed_folders(&changes, |pane, folder, _| {
+                    if pane == p && folder == dir && !targets.is_empty() {
                         Mode::Pasted(targets.clone())
-                    } else if pane_index == p && *folder == dir {
+                    } else if pane == p && folder == dir {
                         Mode::Refresh
                     } else {
                         Mode::Automatic
-                    };
-                    self.reload_or_mark_stale(pane_index, folder.clone(), mode);
-                }
+                    }
+                });
             }
             Reply::Deleting => self.confirming -= 1,
             Reply::Deleted {
@@ -1419,21 +1438,30 @@ impl Controller {
             Reply::Made(p, dir, search_root, result) => {
                 self.operations -= 1;
                 match result {
-                    Ok(path) => {
+                    Ok((path, changes)) => {
                         self.message(format!("完了: {}", shown(&path)));
                         self.invalidate_searches([dir.as_path()], search_root.as_deref());
-                        if search_root.is_none()
-                            && self.data(p).dir == dir
-                            && self.panes[p].pending.as_ref().is_none_or(|mode| {
-                                matches!(
-                                    mode,
-                                    Mode::Refresh | Mode::Automatic | Mode::Sort | Mode::Made(_)
-                                )
-                            })
-                            && self.panes[p].found.is_none()
-                        {
-                            self.navigate(p, dir, Mode::Made(Arc::new(path)));
-                        }
+                        self.refresh_changed_folders(&changes, |index, folder, pane| {
+                            // An ordinary refresh can be replaced to keep the result selected.
+                            if search_root.is_none()
+                                && index == p
+                                && folder == dir
+                                && pane.model.data.borrow().dir == dir
+                                && pane.pending.as_ref().is_none_or(|mode| {
+                                    matches!(
+                                        mode,
+                                        Mode::Refresh
+                                            | Mode::Automatic
+                                            | Mode::Sort
+                                            | Mode::Made(_)
+                                    )
+                                })
+                            {
+                                Mode::Made(path.clone())
+                            } else {
+                                Mode::Automatic
+                            }
+                        });
                     }
                     Err(e) => self.fail(format!("できませんでした: {e}")),
                 }
@@ -1976,6 +2004,12 @@ impl Controller {
                     .map(|_| target)
                     .map_err(|e| e.to_string()),
             };
+            let result = result.map(|path| {
+                let mut changes = ChangedFolders::default();
+                changes.include(&dir);
+                changes.resolve_folders();
+                (Arc::new(path), changes)
+            });
             post(Reply::Made(pane, dir, search_root, result));
         });
         if let Err(error) = worker {
@@ -2220,7 +2254,7 @@ impl Controller {
                 p,
                 fallback_dir,
                 HashSet::new(),
-                PasteChanges::default(),
+                ChangedFolders::default(),
                 Err(error.to_string()),
             ));
         }
@@ -2811,13 +2845,13 @@ impl Controller {
 }
 
 #[derive(Default)]
-struct PasteChanges {
+struct ChangedFolders {
     folders: HashSet<PathBuf>,
     // Shell items without file paths can have sources we cannot identify.
     unknown_sources: bool,
 }
 
-impl PasteChanges {
+impl ChangedFolders {
     fn include(&mut self, folder: &Path) {
         self.folders.insert(folder.to_path_buf());
     }
@@ -2860,7 +2894,7 @@ type AnswerTx = mpsc::SyncSender<(paste::Answer, bool)>;
 /// Paste worker: read the clipboard, plan (asking the UI about each conflict), then run.
 fn paste_job(p: usize, dir: PathBuf) {
     let destinations = shell::PasteDestinations::new(&dir);
-    let mut changes = PasteChanges::default();
+    let mut changes = ChangedFolders::default();
     let ole = shell::Apartment::new();
     let result = ole
         .as_ref()
@@ -2872,7 +2906,7 @@ fn run_paste(
     p: usize,
     dir: &Path,
     destinations: &shell::PasteDestinations,
-    changes: &mut PasteChanges,
+    changes: &mut ChangedFolders,
 ) -> Result<PasteOutcome, String> {
     let clip = shell::read_clip()?;
     let moved = clip.moved;
