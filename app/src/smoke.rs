@@ -2389,7 +2389,9 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let generation = c.panes[0].generation;
                     std::fs::write(dir.join("partial.txt"), "copied").map_err(|e| e.to_string())?;
                     c.operations += 1;
-                    c.handle(Reply::Pasted(0, dir, HashSet::from(["partial.txt".into()]), Ok(PasteOutcome {
+                    let mut changes = PasteChanges::default();
+                    changes.include(&dir);
+                    c.handle(Reply::Pasted(0, dir, HashSet::from(["partial.txt".into()]), changes, Ok(PasteOutcome {
                         aborted: true,
                         ..Default::default()
                     })));
@@ -2405,7 +2407,9 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.navigate(0, root.join("refresh-destination"), Mode::New(None));
                     let generation = c.panes[0].generation;
                     c.operations += 1;
-                    c.handle(Reply::Pasted(0, dir, HashSet::new(), Ok(PasteOutcome::default())));
+                    let mut changes = PasteChanges::default();
+                    changes.include(&dir);
+                    c.handle(Reply::Pasted(0, dir, HashSet::new(), changes, Ok(PasteOutcome::default())));
                     expect(!c.panes[0].stale && c.panes[0].generation == generation, "paste into the old folder leaves navigation alone")?;
                 }
                 148 => {
@@ -2414,7 +2418,10 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let generation = c.panes[0].generation;
                     expect(c.data(0).dir == root.join("refresh-destination"), "navigation reaches the new folder")?;
                     c.operations += 1;
-                    c.handle(Reply::Pasted(0, root.join("paste-refresh-left"), HashSet::new(), Ok(PasteOutcome::default())));
+                    let dir = root.join("paste-refresh-left");
+                    let mut changes = PasteChanges::default();
+                    changes.include(&dir);
+                    c.handle(Reply::Pasted(0, dir, HashSet::new(), changes, Ok(PasteOutcome::default())));
                     expect(c.panes[0].generation == generation, "paste into the old folder does not reload the new folder")?;
                     c.navigate(0, root.join("paste-refresh-left"), Mode::New(None));
                 }
@@ -2438,7 +2445,9 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let (right_dir, rows, _) = listing::read(&before[1].dir, false, || {})?;
                     let right = Arc::new(Snapshot::new(right_dir, rows, None));
                     c.operations += 1;
-                    c.handle(Reply::Pasted(0, dir, HashSet::from(["compared-paste.txt".into()]), Ok(PasteOutcome::default())));
+                    let mut changes = PasteChanges::default();
+                    changes.include(&dir);
+                    c.handle(Reply::Pasted(0, dir, HashSet::from(["compared-paste.txt".into()]), changes, Ok(PasteOutcome::default())));
                     expect(c.panes[0].stale && c.panes[1].generation == generations[1], "paste preserves the staged two-sided refresh")?;
                     c.complete(1, generations[1], Ok(right));
                 }
@@ -2581,6 +2590,81 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     }
                 }
                 178 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    c.end_compare(None);
+                    c.set_layout(3, false);
+                    let parent = root.join("paste-menu");
+                    let dst = parent.join("destination");
+                    std::fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+                    std::fs::write(parent.join("copy.txt"), "copied").map_err(|e| e.to_string())?;
+                    std::fs::write(parent.join("move-error.txt"), "move error").map_err(|e| e.to_string())?;
+                    std::fs::write(parent.join("move-cancel.txt"), "move cancel").map_err(|e| e.to_string())?;
+                    c.navigate(0, parent, Mode::New(None));
+                    c.navigate(1, dst.clone(), Mode::New(None));
+                    c.navigate(2, dst, Mode::New(None));
+                }
+                179 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    let dst = c.data(1).dir.clone();
+                    for p in 0..3 {
+                        c.panes[p].watch = None;
+                    }
+                    if std::env::var_os("ENYFILE_SMOKE_REFRESH_ONLY").is_none() {
+                        let src = c.data(0).dir.join("copy.txt");
+                        shell::set_clipboard(HWND::default(), &[src], false)?;
+                        c.handle(Reply::Menu(ctxmenu::Response {
+                            pane: 0,
+                            outcome: ctxmenu::Outcome::Paste(dst),
+                        }));
+                    } else {
+                        std::fs::write(dst.join("copy.txt"), "copied").map_err(|e| e.to_string())?;
+                        let mut changes = PasteChanges::default();
+                        changes.include(&dst);
+                        c.operations += 1;
+                        c.handle(Reply::Pasted(0, dst, HashSet::from(["copy.txt".into()]), changes, Ok(PasteOutcome::default())));
+                    }
+                }
+                180..=181 => {
+                    if !idle(&c) { return Ok(false); }
+                    if s.step == 180 {
+                        for p in [1, 2] {
+                            expect(names(&c, p).contains(&"copy.txt".into()), "menu paste updates each pane showing the destination")?;
+                            expect(!selected(&c, p).contains(&"copy.txt".into()), "menu paste does not select in another pane")?;
+                        }
+                        s.pass("menu paste refreshes both panes displaying its destination without watchers or cross-pane selection");
+                    } else {
+                        expect(!names(&c, 0).contains(&"move-error.txt".into()), "a failed move refreshes the initiating pane if it displays a source")?;
+                        expect(ui.get_message_error() && ui.get_message().contains("forced partial move error"), "refresh preserves the paste error")?;
+                    }
+                    let mut c = c.borrow_mut();
+                    for p in 0..3 {
+                        c.panes[p].watch = None;
+                    }
+                    let src = c.data(0).dir.clone();
+                    let dst = c.data(1).dir.clone();
+                    let name = if s.step == 180 { "move-error.txt" } else { "move-cancel.txt" };
+                    std::fs::rename(src.join(name), dst.join(name)).map_err(|e| e.to_string())?;
+                    let mut changes = PasteChanges::default();
+                    changes.include(&src);
+                    changes.include(&dst);
+                    let result = if s.step == 180 {
+                        Err("forced partial move error".into())
+                    } else {
+                        Ok(PasteOutcome { moved: true, aborted: true, ..Default::default() })
+                    };
+                    c.operations += 1;
+                    c.handle(Reply::Pasted(0, dst, HashSet::from([name.into()]), changes, result));
+                }
+                182 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(!names(&c, 0).contains(&"move-cancel.txt".into()), "cancelled move refreshes its source")?;
+                    for p in [1, 2] {
+                        expect(names(&c, p).contains(&"move-error.txt".into()) && names(&c, p).contains(&"move-cancel.txt".into()), "both partial moves refresh their destination panes")?;
+                    }
+                    expect(ui.get_message().contains("途中で中止"), "refresh preserves the partial move notification")?;
+                    s.pass("partial moves refresh source and destination after errors or cancellation and preserve notifications");
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

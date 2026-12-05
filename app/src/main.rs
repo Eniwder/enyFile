@@ -116,6 +116,7 @@ enum Reply {
         usize,
         PathBuf,
         HashSet<OsString>,
+        PasteChanges,
         Result<PasteOutcome, String>,
     ),
     Ask(usize, paste::Question, AnswerTx),
@@ -1253,11 +1254,14 @@ impl Controller {
             {
                 continue;
             }
-            if self.panes[p].pending.is_some() {
-                self.panes[p].stale = true;
-            } else {
-                self.navigate(p, dir, Mode::Automatic);
-            }
+            self.reload_or_mark_stale(p, dir, Mode::Automatic);
+        }
+    }
+    fn reload_or_mark_stale(&mut self, p: usize, dir: PathBuf, mode: Mode) {
+        if self.panes[p].pending.is_some() {
+            self.panes[p].stale = true;
+        } else {
+            self.navigate(p, dir, mode);
         }
     }
     fn resumed(&mut self) {
@@ -1312,16 +1316,11 @@ impl Controller {
                 if self.data(p).dir != dir || self.panes[p].found.is_some() {
                     return;
                 }
-                if self.panes[p].pending.is_some() {
-                    self.panes[p].stale = true;
-                } else {
-                    self.navigate(p, dir, Mode::Automatic);
-                }
+                self.reload_or_mark_stale(p, dir, Mode::Automatic);
             }
             Reply::Ask(p, question, reply) => self.ask(p, question, reply),
-            Reply::Pasted(p, dir, targets, result) => {
+            Reply::Pasted(p, dir, targets, changes, result) => {
                 self.operations -= 1;
-                let moved = result.as_ref().is_ok_and(|o| o.moved);
                 match result {
                     Ok(outcome) => {
                         let verb = if outcome.moved { "移動" } else { "コピー" };
@@ -1348,24 +1347,33 @@ impl Controller {
                     }
                     Err(e) => self.fail(format!("貼り付けできません: {e}")),
                 }
-                let pane = &mut self.panes[p];
-                if pane.found.is_none() {
-                    if pane.pending.is_some() {
-                        if pane.pending_path == dir {
-                            pane.stale = true;
-                        }
-                    } else if self.data(p).dir == dir {
-                        let mode = if targets.is_empty() {
-                            Mode::Refresh
-                        } else {
-                            Mode::Pasted(Arc::new(targets))
-                        };
-                        self.navigate(p, dir, mode);
+                let targets = Arc::new(targets);
+                let visible = self.visible();
+                for pane_index in 0..self.panes.len() {
+                    let data = self.data(pane_index);
+                    let pane = &self.panes[pane_index];
+                    if pane.found.is_some() {
+                        continue;
                     }
-                }
-                // The moved items' source folder.
-                if moved {
-                    self.refresh_shown(Some(p));
+                    let folder = if pane.pending.is_some() {
+                        &pane.pending_path
+                    } else {
+                        &data.dir
+                    };
+                    if folder.as_os_str().is_empty()
+                        || !(changes.affects(folder)
+                            || (changes.unknown_sources && pane_index < visible))
+                    {
+                        continue;
+                    }
+                    let mode = if pane_index == p && *folder == dir && !targets.is_empty() {
+                        Mode::Pasted(targets.clone())
+                    } else if pane_index == p && *folder == dir {
+                        Mode::Refresh
+                    } else {
+                        Mode::Automatic
+                    };
+                    self.reload_or_mark_stale(pane_index, folder.clone(), mode);
                 }
             }
             Reply::Deleting => self.confirming -= 1,
@@ -2209,6 +2217,7 @@ impl Controller {
                 p,
                 fallback_dir,
                 HashSet::new(),
+                PasteChanges::default(),
                 Err(error.to_string()),
             ));
         }
@@ -2796,6 +2805,39 @@ impl Controller {
 }
 
 #[derive(Default)]
+struct PasteChanges {
+    folders: HashSet<PathBuf>,
+    // Shell items without file paths can have sources we cannot identify.
+    unknown_sources: bool,
+}
+
+impl PasteChanges {
+    fn include(&mut self, folder: &Path) {
+        self.folders.insert(folder.to_path_buf());
+    }
+
+    fn affects(&self, folder: &Path) -> bool {
+        self.folders.contains(folder) || self.folders.contains(&shell::shell_path(folder))
+    }
+
+    // Keep the request spelling for reads in flight and the resolved spelling
+    // for panes whose listing was already canonicalized.
+    fn resolve_folders(&mut self) {
+        let resolved: Vec<_> = self
+            .folders
+            .iter()
+            .filter_map(|folder| std::fs::canonicalize(folder).ok())
+            .collect();
+        self.folders = self
+            .folders
+            .drain()
+            .chain(resolved)
+            .map(|folder| shell::shell_path(&folder))
+            .collect();
+    }
+}
+
+#[derive(Default)]
 struct PasteOutcome {
     moved: bool,
     aborted: bool,
@@ -2812,17 +2854,19 @@ type AnswerTx = mpsc::SyncSender<(paste::Answer, bool)>;
 /// Paste worker: read the clipboard, plan (asking the UI about each conflict), then run.
 fn paste_job(p: usize, dir: PathBuf) {
     let destinations = shell::PasteDestinations::new(&dir);
+    let mut changes = PasteChanges::default();
     let ole = shell::Apartment::new();
     let result = ole
         .as_ref()
         .map_err(Clone::clone)
-        .and_then(|_| run_paste(p, &dir, &destinations));
-    post(Reply::Pasted(p, dir, destinations.take(), result));
+        .and_then(|_| run_paste(p, &dir, &destinations, &mut changes));
+    post(Reply::Pasted(p, dir, destinations.take(), changes, result));
 }
 fn run_paste(
     p: usize,
     dir: &Path,
     destinations: &shell::PasteDestinations,
+    changes: &mut PasteChanges,
 ) -> Result<PasteOutcome, String> {
     let clip = shell::read_clip()?;
     let moved = clip.moved;
@@ -2834,6 +2878,9 @@ fn run_paste(
     };
     if clip.paths.is_none() {
         // Shell items without paths: the Windows copy engine resolves conflicts itself.
+        changes.include(dir);
+        changes.resolve_folders();
+        changes.unknown_sources = moved;
         return shell::paste_shell_items(dir, &clip, destinations).map(done);
     }
     let paths = clip.paths.unwrap();
@@ -2847,6 +2894,8 @@ fn run_paste(
         if moved {
             return Err("切り取った項目は既にこのフォルダにあります".into());
         }
+        changes.include(dir);
+        changes.resolve_folders();
         return shell::duplicate(&paths, dir, destinations).map(done);
     }
     // Blocks this worker until the user answers; a closed window counts as Cancel.
@@ -2865,6 +2914,21 @@ fn run_paste(
         };
         return Ok(cancelled);
     };
+    // Record possible changes before transfer so partial success also survives an error.
+    if !plan.ops.is_empty() || !plan.replacements.is_empty() || !plan.merged.is_empty() {
+        changes.include(dir);
+        for op in &plan.ops {
+            changes.include(&op.dir);
+        }
+        if moved {
+            for source in plan.ops.iter().map(|op| &op.source).chain(&plan.merged) {
+                if let Some(parent) = source.parent() {
+                    changes.include(parent);
+                }
+            }
+        }
+        changes.resolve_folders();
+    }
     // `transfer` verifies the plan against the disk right before it changes anything.
     let shell::Transferred {
         aborted,
