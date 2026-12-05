@@ -2,8 +2,10 @@
 //! The old side is the left / upper pane.
 use crate::listing::{self, Entry};
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -23,48 +25,94 @@ pub enum FolderState {
 
 pub type FolderStates = HashMap<Arc<PathBuf>, FolderState>;
 
+trait ComparisonName {
+    fn native_name(&self) -> &OsStr;
+    fn folded_name(&self) -> Cow<'_, str>;
+    fn is_directory(&self) -> bool;
+}
+
+impl ComparisonName for Entry {
+    fn native_name(&self) -> &OsStr {
+        self.path.file_name().expect("listing entry has a name")
+    }
+
+    fn folded_name(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.name_fold)
+    }
+
+    fn is_directory(&self) -> bool {
+        self.directory
+    }
+}
+
+impl ComparisonName for listing::Raw {
+    fn native_name(&self) -> &OsStr {
+        &self.name
+    }
+
+    fn folded_name(&self) -> Cow<'_, str> {
+        Cow::Owned(self.name.to_string_lossy().to_lowercase())
+    }
+
+    fn is_directory(&self) -> bool {
+        self.directory
+    }
+}
+
+/// For each left item, its right partner, followed by the right-side usage flags.
+fn match_names<T: ComparisonName>(old: &[T], new: &[T]) -> (Vec<Option<usize>>, Vec<bool>) {
+    let mut partners = vec![None; old.len()];
+    let mut taken = vec![false; new.len()];
+    // Reserve exact matches before a case-insensitive match can claim them.
+    let mut exact = HashMap::with_capacity(new.len());
+    for (j, entry) in new.iter().enumerate() {
+        exact.insert((entry.is_directory(), entry.native_name()), j);
+    }
+    for (i, entry) in old.iter().enumerate() {
+        if let Some(j) = exact.remove(&(entry.is_directory(), entry.native_name())) {
+            partners[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    if exact.is_empty() || partners.iter().all(Option::is_some) {
+        return (partners, taken);
+    }
+
+    let mut folded: HashMap<_, Vec<_>> = HashMap::new();
+    for ((directory, _), j) in exact {
+        folded
+            .entry((directory, new[j].folded_name()))
+            .or_default()
+            .push(j);
+    }
+    // Resolve folded collisions in native name order, independently of enumeration
+    // order or the natural sort used by the display. Pop the smallest right name.
+    for candidates in folded.values_mut() {
+        candidates.sort_unstable_by(|&a, &b| new[b].native_name().cmp(new[a].native_name()));
+    }
+    let mut unmatched: Vec<_> = (0..old.len()).filter(|&i| partners[i].is_none()).collect();
+    unmatched.sort_unstable_by(|&a, &b| old[a].native_name().cmp(old[b].native_name()));
+    for i in unmatched {
+        let entry = &old[i];
+        if let Some(j) = folded
+            .get_mut(&(entry.is_directory(), entry.folded_name()))
+            .and_then(Vec::pop)
+        {
+            partners[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    (partners, taken)
+}
+
 /// Matches names independently of display order, then merges the two name-sorted listings.
 /// Indexes refer to the base listings.
 pub fn match_rows(old: &[Entry], new: &[Entry]) -> Vec<[Option<usize>; 2]> {
-    let mut pairs: Vec<_> = (0..old.len()).map(|i| [Some(i), None]).collect();
-    let mut taken = vec![false; new.len()];
-    // Reserve exact matches before a case-insensitive match can claim them.
-    {
-        let mut exact = HashMap::with_capacity(new.len());
-        for (j, entry) in new.iter().enumerate() {
-            exact.insert((entry.directory, entry.wide_name.as_slice()), j);
-        }
-        for (i, entry) in old.iter().enumerate() {
-            if let Some(j) = exact.remove(&(entry.directory, entry.wide_name.as_slice())) {
-                pairs[i][1] = Some(j);
-                taken[j] = true;
-            }
-        }
-    }
-    {
-        let mut folded = HashMap::new();
-        for (j, entry) in new.iter().enumerate().rev() {
-            if !taken[j] {
-                folded
-                    .entry((entry.directory, entry.name_fold.as_str()))
-                    .or_insert_with(Vec::new)
-                    .push(j);
-            }
-        }
-        for (i, entry) in old.iter().enumerate() {
-            if pairs[i][1].is_none()
-                && let Some(j) = folded
-                    .get_mut(&(entry.directory, entry.name_fold.as_str()))
-                    .and_then(Vec::pop)
-            {
-                pairs[i][1] = Some(j);
-                taken[j] = true;
-            }
-        }
-    }
+    let (partners, taken) = match_names(old, new);
+    let pairs = partners.into_iter().enumerate().map(|(i, j)| [Some(i), j]);
     let right_only_count = taken.iter().filter(|&&taken| !taken).count();
     if right_only_count == 0 {
-        return pairs;
+        return pairs.collect();
     }
     let mut right_only = taken
         .into_iter()
@@ -72,7 +120,7 @@ pub fn match_rows(old: &[Entry], new: &[Entry]) -> Vec<[Option<usize>; 2]> {
         .filter_map(|(j, taken)| (!taken).then_some(j))
         .peekable();
     let mut display = Vec::with_capacity(old.len() + right_only_count);
-    for (i, pair) in pairs.into_iter().enumerate() {
+    for (i, pair) in pairs.enumerate() {
         // The left entry supplies the display key for a paired row.
         while let Some(j) =
             right_only.next_if(|&j| listing::name_order(&old[i], &new[j]) == Ordering::Greater)
@@ -113,23 +161,8 @@ pub fn compare_children(
 ) -> Option<FolderResult> {
     let reparse = FILE_ATTRIBUTE_REPARSE_POINT.0;
     let attributes = |dir: &Path| std::fs::symlink_metadata(dir).map(|m| m.file_attributes());
-    let children = |dir: &Path, show_hidden| {
-        listing::scan_folder(dir, show_hidden, true, stop)
-            .transpose()
-            .map(|scan| {
-                scan.map(|scan| {
-                    let mut rows: Vec<_> = scan
-                        .rows
-                        .into_iter()
-                        .map(|row| (row.name.to_string_lossy().to_lowercase(), row))
-                        .collect();
-                    rows.sort_unstable_by(|(a, ar), (b, br)| {
-                        a.cmp(b).then_with(|| ar.name.cmp(&br.name))
-                    });
-                    rows
-                })
-            })
-    };
+    let children =
+        |dir: &Path, show_hidden| listing::scan_folder(dir, show_hidden, true, stop).transpose();
     let mut result = FolderResult::default();
     let mut pending = vec![(old.to_path_buf(), new.to_path_buf())];
     while let Some((old, new)) = pending.pop() {
@@ -145,40 +178,7 @@ pub fn compare_children(
             children(&old, show_hidden[0])?,
             children(&new, show_hidden[1])?,
         ) {
-            let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
-            while let (Some((an, _)), Some((bn, _))) = (a.peek(), b.peek()) {
-                match an.cmp(bn) {
-                    Ordering::Less => {
-                        result.changed = true;
-                        a.next();
-                    }
-                    Ordering::Greater => {
-                        result.changed = true;
-                        b.next();
-                    }
-                    Ordering::Equal => {
-                        let (_, a) = a.next().unwrap();
-                        let (_, b) = b.next().unwrap();
-                        let attr_diff = a.attributes ^ b.attributes;
-                        result.changed |= a.directory != b.directory
-                            || reparse_differs(a.attributes, b.attributes)
-                            || (!a.directory
-                                && (a.size != b.size
-                                    || time_differs(a.modified, b.modified)
-                                    || attr_diff & FILE_DIFF_ATTRIBUTES != 0));
-                        if a.directory
-                            && b.directory
-                            && (a.attributes | b.attributes) & reparse == 0
-                        {
-                            pending.push((old.join(a.name), new.join(b.name)));
-                        }
-                    }
-                }
-                if result.changed {
-                    return (!stop.load(AtomicOrdering::Relaxed)).then_some(result);
-                }
-            }
-            result.changed = a.peek().is_some() || b.peek().is_some();
+            result.changed = compare_child_rows(&old, &new, &a.rows, &b.rows, &mut pending);
         } else {
             result.unreadable = true;
         }
@@ -187,6 +187,37 @@ pub fn compare_children(
         }
     }
     (!stop.load(AtomicOrdering::Relaxed)).then_some(result)
+}
+
+/// Returns true as soon as a difference is known, leaving queued descendants unvisited.
+fn compare_child_rows(
+    old: &Path,
+    new: &Path,
+    a: &[listing::Raw],
+    b: &[listing::Raw],
+    pending: &mut Vec<(PathBuf, PathBuf)>,
+) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    let (partners, _) = match_names(a, b);
+    let reparse = FILE_ATTRIBUTE_REPARSE_POINT.0;
+    for (a, j) in a.iter().zip(partners) {
+        let Some(j) = j else { return true };
+        let b = &b[j];
+        if reparse_differs(a.attributes, b.attributes)
+            || (!a.directory
+                && (a.size != b.size
+                    || time_differs(a.modified, b.modified)
+                    || (a.attributes ^ b.attributes) & FILE_DIFF_ATTRIBUTES != 0))
+        {
+            return true;
+        }
+        if a.directory && (a.attributes | b.attributes) & reparse == 0 {
+            pending.push((old.join(&a.name), new.join(&b.name)));
+        }
+    }
+    false
 }
 
 /// How one row differs. `kind`: 0 same, 1 only on the new side ("+"), 2 only on the old
@@ -489,6 +520,8 @@ mod tests {
         new[0].path = Arc::new(b.clone());
         let stop = AtomicBool::new(false);
         assert!(folder_changes(&old, &new, [false; 2], &stop).is_empty());
+        let cancelled = AtomicBool::new(true);
+        assert!(compare_children(&a, &b, [false; 2], &cancelled).is_none());
 
         let direct = a.join("direct.txt");
         std::fs::write(&direct, b"only on the old side").unwrap();
@@ -802,6 +835,59 @@ mod tests {
         let (only, shown) = align(&old, &new, true);
         assert_eq!(only.pairs, [[Some(0), None]]);
         assert_eq!(shown[0][0].name, "cASE.txt");
+    }
+
+    #[test]
+    fn case_collisions_have_the_same_differences_at_both_depths() {
+        let old = [
+            entry("CASE.txt", false, 1, 0),
+            entry("Case.txt", false, 2, 0),
+        ];
+        for (sizes, expected) in [([1, 2], [0, 0, 2, 0]), ([2, 1], [0, 0, 0, 2])] {
+            let new = [
+                entry("Case.txt", false, sizes[0], 0),
+                entry("case.txt", false, sizes[1], 0),
+            ];
+            for (left, right, counts) in [
+                (&old[..], &new[..], expected),
+                (
+                    &old[..],
+                    &new[..1],
+                    [1, 0, expected[2] / 2, expected[3] / 2],
+                ),
+                (
+                    &new[..1],
+                    &old[..],
+                    [0, 1, expected[2] / 2, expected[3] / 2],
+                ),
+            ] {
+                assert_eq!(align(left, right, false).0.counts, counts);
+                // Reversed enumeration exercises the recursive path without requiring
+                // a case-sensitive test directory on the host filesystem.
+                let raw = |rows: &[Entry]| {
+                    rows.iter()
+                        .rev()
+                        .map(|row| listing::Raw {
+                            name: row.name.as_str().into(),
+                            size: row.size,
+                            modified: row.modified,
+                            attributes: row.attributes,
+                            directory: row.directory,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    compare_child_rows(
+                        Path::new("old"),
+                        Path::new("new"),
+                        &raw(left),
+                        &raw(right),
+                        &mut Vec::new()
+                    ),
+                    counts[..3].iter().any(|&n| n != 0),
+                );
+            }
+        }
     }
 
     #[test]
