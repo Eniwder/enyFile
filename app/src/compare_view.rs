@@ -31,7 +31,7 @@ pub(super) struct Comparing {
     sort: [(usize, bool); 2],
     /// A manual refresh commits its listings together.
     refresh: Option<[Option<Arc<Snapshot>>; 2]>,
-    checking: Option<FolderCheck>,
+    pub(super) checking: Option<FolderCheck>,
     matches: Option<Matches>,
     pub(super) counts: [usize; 4],
     pub(super) pending: usize,
@@ -46,7 +46,7 @@ struct Matches {
 type FolderPair = [Arc<PathBuf>; 2];
 type FolderReply = (Arc<PathBuf>, compare::FolderResult);
 
-struct FolderCheck {
+pub(super) struct FolderCheck {
     stop: Arc<AtomicBool>,
     pairs: Arc<Mutex<std::vec::IntoIter<FolderPair>>>,
     show_hidden: [bool; 2],
@@ -148,7 +148,7 @@ impl Controller {
         let data = match result {
             Ok(data) => data,
             Err(error) => {
-                self.cancel_compare_refresh();
+                self.fail_compare_refresh();
                 self.fail(format!("比較を更新できません: {error}"));
                 return;
             }
@@ -172,6 +172,12 @@ impl Controller {
                 self.navigate(p, self.data(p).dir.clone(), Mode::Automatic);
             }
         }
+    }
+
+    pub(super) fn fail_compare_refresh(&mut self) {
+        self.cancel_compare_refresh();
+        // The failed listings do not invalidate checks of the retained snapshots.
+        self.recompare();
     }
 
     pub(super) fn compare_summary(&self, p: usize) -> String {

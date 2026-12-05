@@ -690,7 +690,7 @@ impl Controller {
             .recover(&mut pane.retiring_worker, || Worker::new(p));
         self.busy(p, false);
         if comparing {
-            self.cancel_compare_refresh();
+            self.fail_compare_refresh();
         } else {
             self.resume_compare_alignment(p);
         }

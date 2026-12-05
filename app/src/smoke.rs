@@ -2665,6 +2665,67 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     }
                     expect(ui.get_message().contains("途中で中止"), "refresh preserves the partial move notification")?;
                     s.pass("partial moves refresh source and destination after errors or cancellation and preserve notifications");
+                }
+                183..=188 => {
+                    let case = (s.step - 183) / 3;
+                    match (s.step - 183) % 3 {
+                        0 => {
+                            let mut c = c.borrow_mut();
+                            c.end_compare(None);
+                            for p in [0, 1] {
+                                c.panes[p].column = 0;
+                                c.panes[p].descending = false;
+                                let dir = root.join(format!("checked-refresh-{case}-{p}"));
+                                for (folder, content) in [("same", ""), ("different", if p == 0 { "a" } else { "longer" })] {
+                                    std::fs::create_dir_all(dir.join(folder)).map_err(|e| e.to_string())?;
+                                    if !content.is_empty() {
+                                        std::fs::write(dir.join(folder).join("item.txt"), content).map_err(|e| e.to_string())?;
+                                    }
+                                }
+                                c.navigate(p, dir, Mode::New(None));
+                            }
+                        }
+                        1 => {
+                            if !idle(&c) { return Ok(false); }
+                            let mut c = c.borrow_mut();
+                            c.active(1);
+                            c.active(0);
+                            c.toggle_compare();
+                            c.toggle_compare();
+                            expect(c.compare.as_ref().is_some_and(|k| k.pending == 2), "both child checks start pending")?;
+                            c.refresh_compare();
+                            for p in [0, 1] {
+                                // Keep the real child checks and control when the listing replies arrive.
+                                c.panes[p].generation += 1;
+                            }
+                        }
+                        _ => {
+                            let mut controller = c.borrow_mut();
+                            if controller.compare.as_ref().is_some_and(|k| k.checking.is_some()) { return Ok(false); }
+                            expect(controller.compare.as_ref().is_some_and(|k| k.pending == 2), "child checks finish while their display is deferred")?;
+                            let generation = controller.panes[1].generation;
+                            let staged = Arc::new(Snapshot::new(controller.data(0).dir.clone(), Vec::new(), None));
+                            let other_generation = controller.panes[0].generation;
+                            controller.complete(0, other_generation, Ok(staged));
+                            let message = if case == 0 {
+                                controller.complete(1, generation, Err("forced refresh error after child checks".into()));
+                                "forced refresh error after child checks"
+                            } else {
+                                controller.panes[1].listing_progress = Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
+                                controller.listing_timed_out(1, generation);
+                                "フォルダの応答"
+                            };
+                            expect(controller.compare.as_ref().is_some_and(|k| k.pending == 0 && k.counts == [0, 0, 1, 1]), "retained listings show the completed child counts")?;
+                            drop(controller);
+                            for p in [0, 1] {
+                                expect(compared(&c, p) == ["different"], "both retained sides show only the confirmed difference")?;
+                            }
+                            expect(ui.get_message_error() && ui.get_message().contains(message), "child updates preserve the listing error")?;
+                            s.pass(&format!("comparison applies completed child checks after F5 {}", if case == 0 { "failure" } else { "timeout" }));
+                        }
+                    }
+                }
+                189 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());
