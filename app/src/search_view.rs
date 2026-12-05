@@ -1,4 +1,4 @@
-use super::{CONTROLLER, Controller, Mode, Reply, Saved, finder, listing, post};
+use super::{CONTROLLER, Controller, Mode, Reply, Saved, finder, listing, post, shell};
 use crate::listing::{Entry, Selection};
 use crate::rows::{Snapshot, Special};
 use std::{
@@ -345,20 +345,33 @@ impl Controller {
 
     /// A changed folder affects a walk rooted there or a walk that supplied the
     /// mutated result, including results reached by following links.
-    pub(super) fn invalidate_search(&mut self, p: usize, dir: &Path, indexed_root: Option<&Path>) {
-        let affected = |root: &Path| root == dir || indexed_root == Some(root);
-        let pane = &mut self.panes[p];
-        if pane
-            .finder
-            .as_ref()
-            .is_some_and(|session| affected(&session.root))
-        {
-            pane.finder = None;
+    pub(super) fn invalidate_searches<'a>(
+        &mut self,
+        folders: impl IntoIterator<Item = &'a Path>,
+        indexed_root: Option<&Path>,
+    ) {
+        let folders: Vec<_> = folders.into_iter().map(shell::shell_path).collect();
+        let indexed_root = indexed_root.map(shell::shell_path);
+        let affected = |root: &Path| {
+            let root = shell::shell_path(root);
+            indexed_root.as_ref() == Some(&root)
+                || folders.iter().any(|folder| folder.starts_with(&root))
+        };
+        let last_query = self.tree_search.clone();
+        for p in 0..self.panes.len() {
+            let pane = &mut self.panes[p];
+            if let Some(found) = pane.found.as_ref().filter(|found| affected(&found.root)) {
+                let text = found.text.clone();
+                self.search_tree(p, &text);
+            } else if pane
+                .finder
+                .as_ref()
+                .is_some_and(|session| affected(&session.root))
+            {
+                pane.finder = None;
+            }
         }
-        if let Some(found) = pane.found.as_ref().filter(|found| affected(&found.root)) {
-            let text = found.text.clone();
-            self.search_tree(p, &text);
-        }
+        self.tree_search = last_query;
     }
     /// Typing in the recursive search bar: the query waits for a pause in the keys.
     /// Past the index limit every query reads the disk, so it waits for Enter.

@@ -111,7 +111,11 @@ fn searched(c: &Rc<RefCell<Controller>>, text: &str) -> bool {
 }
 
 fn search_answered(c: &Controller, text: &str) -> bool {
-    let pane = &c.panes[0];
+    pane_search_answered(c, 0, text)
+}
+
+fn pane_search_answered(c: &Controller, p: usize, text: &str) -> bool {
+    let pane = &c.panes[p];
     pane.pending.is_none()
         && pane.found.as_ref().is_some_and(|f| {
             f.text == text
@@ -2477,9 +2481,8 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                             if !searched(&c, "item-*") { return Ok(false); }
                             expect(found(&c) == ["item-keep.txt", "nested\\item-delete.txt"], "both files are indexed before deletion")?;
                             let mut c = c.borrow_mut();
-                            let origin = DeleteOrigin {
-                                pane: 0,
-                                dir: c.data(0).dir.clone(),
+                            let changes = DeleteChanges {
+                                folders: HashSet::from([tree.join("nested"), tree.clone()]),
                                 search_root: Some(tree.clone()),
                             };
                             c.operations += 1;
@@ -2505,7 +2508,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                                 6 => Err("forced delete failure after removing an item".into()),
                                 _ => Ok(false),
                             };
-                            c.handle(Reply::Deleted { origin: Some(origin), result, answered: true });
+                            c.handle(Reply::Deleted { changes: Some(changes), result, answered: true });
                         }
                         _ => {
                             if !idle(&c) { return Ok(false); }
@@ -2726,6 +2729,97 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     }
                 }
                 189 => {
+                    let mut c = c.borrow_mut();
+                    c.end_compare(None);
+                    let tree = root.join("cross-search");
+                    let child = tree.join("nested");
+                    let other = root.join("cross-search-other");
+                    for dir in [&child, &other] {
+                        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                    }
+                    for name in ["item-rename.txt", "item-delete.txt", "item-move.txt"] {
+                        std::fs::write(child.join(name), name).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(other.join("item-other.txt"), "other").map_err(|e| e.to_string())?;
+                    for (p, dir) in [tree, child, other].into_iter().enumerate() {
+                        c.navigate(p, dir, Mode::New(None));
+                    }
+                }
+                190 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    c.search_tree(0, "item-*");
+                    c.search_tree(2, "item-*");
+                }
+                191 => {
+                    if !searched(&c, "item-*") || !pane_search_answered(&c.borrow(), 2, "item-*") { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    s.session = c.panes[2].finder.as_ref().ok_or("no unrelated search index")?.id;
+                    let (send, receive) = mpsc::channel();
+                    s.naming_gate = Some(send);
+                    NAMING_GATE.set(Some(receive));
+                    let path = c.data(1).dir.join("item-rename.txt");
+                    c.open_name(1, NameKind::Rename(path));
+                    c.name_done(true, "item-renamed.txt".into());
+                    expect(c.operations == 1, "the other pane has an in-flight rename")?;
+                    c.open_find(0, 3);
+                    c.find_done(true, "item-?*");
+                }
+                192 => {
+                    if !pane_search_answered(&c.borrow(), 0, "item-?*") { return Ok(false); }
+                    s.naming_gate.take().ok_or("no cross-pane rename gate")?.send(()).map_err(|e| e.to_string())?;
+                }
+                193 => {
+                    if !searched(&c, "item-?*") { return Ok(false); }
+                    expect(names(&c, 0).contains(&"item-renamed.txt".into()) && !names(&c, 0).contains(&"item-rename.txt".into()), "the child rename updates the other pane's latest query")?;
+                    let mut c = c.borrow_mut();
+                    expect(c.panes[2].finder.as_ref().is_some_and(|f| f.id == s.session), "a sibling folder with the same path prefix keeps its search index")?;
+                    let dir = c.data(1).dir.clone();
+                    std::fs::remove_file(dir.join("item-delete.txt")).map_err(|e| e.to_string())?;
+                    c.operations += 1;
+                    c.confirming += 1;
+                    c.handle(Reply::Deleted {
+                        changes: Some(DeleteChanges { folders: HashSet::from([dir]), search_root: None }),
+                        result: Ok(true),
+                        answered: false,
+                    });
+                }
+                194 => {
+                    if !searched(&c, "item-?*") { return Ok(false); }
+                    expect(!names(&c, 0).contains(&"item-delete.txt".into()), "a deletion with skips updates the other pane's results")?;
+                    let mut c = c.borrow_mut();
+                    let src = c.data(1).dir.clone();
+                    let dst = c.data(2).dir.clone();
+                    std::fs::rename(src.join("item-move.txt"), dst.join("item-move.txt")).map_err(|e| e.to_string())?;
+                    let mut changes = PasteChanges::default();
+                    changes.include(src.parent().unwrap());
+                    changes.include(&src);
+                    changes.include(&dst);
+                    let before = c.searches;
+                    c.operations += 1;
+                    c.handle(Reply::Pasted(1, dst, HashSet::from(["item-move.txt".into()]), changes, Ok(PasteOutcome { moved: true, aborted: true, ..Default::default() })));
+                    expect(c.searches == before + 4, "the move restarts each affected search once")?;
+                    expect(c.tree_search == "item-?*", "background refresh preserves the last manually entered query")?;
+                }
+                195 => {
+                    if !searched(&c, "item-?*") || !pane_search_answered(&c.borrow(), 2, "item-*") { return Ok(false); }
+                    expect(names(&c, 0) == ["item-renamed.txt"], "the partial move updates the source search")?;
+                    expect(names(&c, 2) == ["item-move.txt", "item-other.txt"], "the partial move updates the destination search")?;
+                    let mut c = c.borrow_mut();
+                    c.close_found(0);
+                    let dst = c.data(1).dir.clone();
+                    std::fs::write(dst.join("item-copy.txt"), "copy").map_err(|e| e.to_string())?;
+                    let mut changes = PasteChanges::default();
+                    changes.include(&dst);
+                    c.operations += 1;
+                    c.handle(Reply::Pasted(1, dst, HashSet::from(["item-copy.txt".into()]), changes, Ok(PasteOutcome::default())));
+                }
+                196 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(c.borrow().panes[0].found.is_none() && c.borrow().panes[0].finder.is_none(), "a paste completion does not reopen a closed search")?;
+                    s.pass("other panes' rename, deletion and partial move refresh only related search indexes and preserve current queries and closed searches");
+                }
+                197 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

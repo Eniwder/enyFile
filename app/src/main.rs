@@ -94,9 +94,8 @@ struct Naming {
     /// Lower-cased names already in the folder (the renamed item itself excluded).
     taken: HashSet<String>,
 }
-struct DeleteOrigin {
-    pane: usize,
-    dir: PathBuf,
+struct DeleteChanges {
+    folders: HashSet<PathBuf>,
     search_root: Option<PathBuf>,
 }
 enum Reply {
@@ -124,7 +123,7 @@ enum Reply {
     Deleting,
     /// Whether `Deleting` came first.
     Deleted {
-        origin: Option<DeleteOrigin>,
+        changes: Option<DeleteChanges>,
         result: Result<bool, String>,
         answered: bool,
     },
@@ -1347,6 +1346,7 @@ impl Controller {
                     }
                     Err(e) => self.fail(format!("貼り付けできません: {e}")),
                 }
+                self.invalidate_searches(changes.folders.iter().map(PathBuf::as_path), None);
                 let targets = Arc::new(targets);
                 let visible = self.visible();
                 for pane_index in 0..self.panes.len() {
@@ -1378,7 +1378,7 @@ impl Controller {
             }
             Reply::Deleting => self.confirming -= 1,
             Reply::Deleted {
-                origin,
+                changes,
                 result,
                 answered,
             } => {
@@ -1392,8 +1392,11 @@ impl Controller {
                     Err(e) => self.fail(format!("削除できません: {e}")),
                 }
                 // Even a cancelled or failed Shell operation may have deleted some items.
-                if let Some(origin) = origin {
-                    self.invalidate_search(origin.pane, &origin.dir, origin.search_root.as_deref());
+                if let Some(changes) = changes {
+                    self.invalidate_searches(
+                        changes.folders.iter().map(PathBuf::as_path),
+                        changes.search_root.as_deref(),
+                    );
                 }
                 self.refresh_shown(None);
             }
@@ -1418,7 +1421,7 @@ impl Controller {
                 match result {
                     Ok(path) => {
                         self.message(format!("完了: {}", shown(&path)));
-                        self.invalidate_search(p, &dir, search_root.as_deref());
+                        self.invalidate_searches([dir.as_path()], search_root.as_deref());
                         if search_root.is_none()
                             && self.data(p).dir == dir
                             && self.panes[p].pending.as_ref().is_none_or(|mode| {
@@ -2325,9 +2328,12 @@ impl Controller {
             self.message("項目が選択されていません");
             return;
         }
-        let origin = DeleteOrigin {
-            pane: p,
-            dir: self.data(p).dir.clone(),
+        let changes = DeleteChanges {
+            folders: paths
+                .iter()
+                .filter_map(|path| path.parent())
+                .map(Path::to_path_buf)
+                .collect(),
             search_root: self.panes[p].found.as_ref().map(|found| found.root.clone()),
         };
         let panes: Vec<_> = self
@@ -2364,7 +2370,7 @@ impl Controller {
                     post(Reply::Deleting);
                 });
                 post(Reply::Deleted {
-                    origin: Some(origin),
+                    changes: Some(changes),
                     result,
                     answered: answered.load(Ordering::Relaxed),
                 })
@@ -2372,7 +2378,7 @@ impl Controller {
         });
         if let Err(error) = worker {
             self.handle(Reply::Deleted {
-                origin: None,
+                changes: None,
                 result: Err(error.to_string()),
                 answered: false,
             });
