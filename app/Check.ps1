@@ -18,10 +18,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed' }
 & cargo clippy --release --locked @cargoArgs --manifest-path $manifest --all-targets --all-features -- -D warnings
 if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
 if (-not $NoBuild) {
-    & cargo build --release @cargoArgs --manifest-path $manifest
+    & cargo build --release --locked @cargoArgs --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 }
-& cargo test --release @cargoArgs --manifest-path $manifest
+& cargo test --release --locked @cargoArgs --manifest-path $manifest
 if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed' }
 
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'data') -Directory -Filter 'smoke-*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
