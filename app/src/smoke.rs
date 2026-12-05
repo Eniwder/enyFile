@@ -2516,6 +2516,71 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     }
                 }
                 172 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    for (p, dir) in ["refresh-left", "refresh-right"].into_iter().enumerate() {
+                        c.navigate(p, root.join(dir), Mode::New(None));
+                    }
+                }
+                173 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    c.active(1);
+                    c.active(0);
+                    c.toggle_compare();
+                }
+                174..=177 => {
+                    if !idle(&c) { return Ok(false); }
+                    let case = s.step - 174;
+                    let failed = case % 2;
+                    let succeeded = 1 - failed;
+                    let timeout = case >= 2;
+                    let new_name = format!("auto-success-{case}.txt");
+                    let existing_name = if failed == 0 { "left.txt" } else { "fresh.txt" };
+                    {
+                        let mut c = c.borrow_mut();
+                        if case == 2 {
+                            c.toggle_compare();
+                        }
+                        for p in [0, 1] {
+                            c.panes[p].watch = None;
+                        }
+                        let dirs = [0, 1].map(|p| c.data(p).dir.clone());
+                        std::fs::write(dirs[succeeded].join(&new_name), "updated").map_err(|e| e.to_string())?;
+                        let (dir, mut rows, _) = listing::read(&dirs[succeeded], false, || {})?;
+                        listing::sort(&mut rows, 0, false);
+                        let snapshot = Arc::new(Snapshot::new(dir, rows, None));
+                        for (p, dir) in dirs.into_iter().enumerate() {
+                            c.handle(Reply::Changed(p, dir));
+                            expect(matches!(c.panes[p].pending, Some(Mode::Automatic)), "both sides are reading automatically")?;
+                            // Suppress the actual worker replies in this controlled ordering test.
+                            c.panes[p].generation += 1;
+                        }
+                        let generation = c.panes[succeeded].generation;
+                        c.complete(succeeded, generation, Ok(snapshot));
+                        expect(c.panes[failed].pending.is_some(), "the other automatic listing is still pending")?;
+                        let generation = c.panes[failed].generation;
+                        if timeout {
+                            c.panes[failed].listing_progress = Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
+                            c.listing_timed_out(failed, generation);
+                        } else {
+                            c.complete(failed, generation, Err("forced automatic read failure".into()));
+                        }
+                        let left = c.panes[0].model.compare.borrow();
+                        let right = c.panes[1].model.compare.borrow();
+                        expect(matches!((&*left, &*right), (Some((a, 0)), Some((b, 1))) if Rc::ptr_eq(a, b)), "both panes share the restored alignment")?;
+                        let message = if timeout { "フォルダの応答" } else { "forced automatic read failure" };
+                        expect(ui.get_message_error() && ui.get_message().contains(message), "alignment recovery preserves the read error")?;
+                    }
+                    expect(compared(&c, succeeded).contains(&new_name) && compared(&c, failed).contains(&existing_name.into()), "alignment uses the new successful listing and the last available failed-side listing")?;
+                    if timeout {
+                        expect(!compared(&c, 0).contains(&"common.txt".into()), "alignment recovery keeps differences-only mode")?;
+                    }
+                    if case == 3 {
+                        s.pass("automatic comparison refresh restores alignment after a read error or timeout on either side");
+                    }
+                }
+                178 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

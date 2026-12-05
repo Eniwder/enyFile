@@ -690,6 +690,8 @@ impl Controller {
         self.busy(p, false);
         if comparing {
             self.cancel_compare_refresh();
+        } else {
+            self.resume_compare_alignment(p);
         }
         recovery::record(format!(
             "listing timeout: pane={}, generation={generation}, worker_slot_available={can_retry}, last_folder={}",
@@ -1495,6 +1497,7 @@ impl Controller {
                     self.navigate(p, root, Mode::New(None));
                     return;
                 }
+                self.resume_compare_alignment(p);
                 self.fail(format!("フォルダを開けません: {e}"));
                 return;
             }

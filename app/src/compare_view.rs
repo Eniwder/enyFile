@@ -316,6 +316,19 @@ impl Controller {
             .as_ref()
             .and_then(|c| c.panes.iter().position(|&q| q == p))
     }
+
+    pub(super) fn resume_compare_alignment(&mut self, p: usize) {
+        if self
+            .compare
+            .as_ref()
+            .is_some_and(|c| c.panes.contains(&p) && c.matches.is_none())
+        {
+            // The other pane may have committed a listing while this one was busy.
+            // Keep the failed side's last successful snapshot when aligning the rows.
+            self.recompare();
+        }
+    }
+
     /// Lines up the two listings again (after any reload of either side).
     fn recompare(&mut self) {
         let Some(c) = &mut self.compare else { return };
