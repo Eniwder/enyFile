@@ -2447,7 +2447,75 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(compared(&c, 0).contains(&"compared-paste.txt".into()) && compared(&c, 1).contains(&"other-side.txt".into()), "comparison keeps both refresh results and picks up the paste")?;
                     s.pass("paste refreshes without notifications, preserves navigation, and updates comparison");
                 }
-                151 => {
+                151..=171 => {
+                    let case = (s.step - 151) / 3;
+                    let query = if case == 3 { "item-?*" } else { "item-*" };
+                    let tree = root.join(format!("delete-search-{case}"));
+                    match (s.step - 151) % 3 {
+                        0 => {
+                            if !idle(&c) { return Ok(false); }
+                            if c.borrow().data(0).dir != tree {
+                                std::fs::create_dir_all(tree.join("nested")).map_err(|e| e.to_string())?;
+                                for name in ["item-keep.txt", "nested/item-delete.txt"] {
+                                    std::fs::write(tree.join(name), name).map_err(|e| e.to_string())?;
+                                }
+                                c.borrow_mut().navigate(0, tree, Mode::New(None));
+                                return Ok(false);
+                            }
+                            c.borrow_mut().search_tree(0, "item-*");
+                        }
+                        1 => {
+                            if !searched(&c, "item-*") { return Ok(false); }
+                            expect(found(&c) == ["item-keep.txt", "nested\\item-delete.txt"], "both files are indexed before deletion")?;
+                            let mut c = c.borrow_mut();
+                            let origin = DeleteOrigin {
+                                pane: 0,
+                                dir: c.data(0).dir.clone(),
+                                search_root: Some(tree.clone()),
+                            };
+                            c.operations += 1;
+                            c.confirming += 1;
+                            c.handle(Reply::Deleting);
+                            match case {
+                                3 => {
+                                    c.open_find(0, 3);
+                                    c.find_done(true, query);
+                                }
+                                4 => c.close_found(0),
+                                5 => c.navigate(0, root.join("refresh-left"), Mode::New(None)),
+                                _ => {}
+                            }
+                            // Change real fixture files and inject the Shell completion so its
+                            // cancellation and error paths are deterministic without a dialog.
+                            std::fs::remove_file(tree.join("nested/item-delete.txt")).map_err(|e| e.to_string())?;
+                            if case == 2 {
+                                std::fs::remove_file(tree.join("item-keep.txt")).map_err(|e| e.to_string())?;
+                            }
+                            let result = match case {
+                                1 | 2 => Ok(true),
+                                6 => Err("forced delete failure after removing an item".into()),
+                                _ => Ok(false),
+                            };
+                            c.handle(Reply::Deleted { origin: Some(origin), result, answered: true });
+                        }
+                        _ => {
+                            if !idle(&c) { return Ok(false); }
+                            expect(c.borrow().confirming == 0, "delete restores confirmation count")?;
+                            if case == 4 || case == 5 {
+                                let expected_dir = if case == 4 { tree } else { root.join("refresh-left") };
+                                expect(c.borrow().panes[0].found.is_none() && c.borrow().data(0).dir == expected_dir, "late delete leaves closed search and navigation intact")?;
+                            } else {
+                                if !searched(&c, query) { return Ok(false); }
+                                let expected: &[&str] = if case == 2 { &[] } else { &["item-keep.txt"] };
+                                expect(found(&c) == expected, "delete refreshes results for the current query")?;
+                            }
+                            if case == 6 {
+                                s.pass("deletion refreshes search after success, partial success, cancellation and errors, preserves newer queries, and never reopens closed results");
+                            }
+                        }
+                    }
+                }
+                172 => {
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

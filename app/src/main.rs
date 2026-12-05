@@ -94,6 +94,11 @@ struct Naming {
     /// Lower-cased names already in the folder (the renamed item itself excluded).
     taken: HashSet<String>,
 }
+struct DeleteOrigin {
+    pane: usize,
+    dir: PathBuf,
+    search_root: Option<PathBuf>,
+}
 enum Reply {
     /// Per-file icons (exe, lnk, ...) of the listing in this pane are ready.
     Icons(usize),
@@ -117,7 +122,11 @@ enum Reply {
     /// A delete's confirmation was answered yes (or there was none).
     Deleting,
     /// Whether `Deleting` came first.
-    Deleted(Result<bool, String>, bool),
+    Deleted {
+        origin: Option<DeleteOrigin>,
+        result: Result<bool, String>,
+        answered: bool,
+    },
     Opened(Result<(), String>),
     /// A `shell:` name typed in pane `usize`: its folder, or None when Explorer showed it.
     ShellFolder(usize, u64, Result<Option<PathBuf>, String>),
@@ -1358,7 +1367,11 @@ impl Controller {
                 }
             }
             Reply::Deleting => self.confirming -= 1,
-            Reply::Deleted(result, answered) => {
+            Reply::Deleted {
+                origin,
+                result,
+                answered,
+            } => {
                 self.operations -= 1;
                 if !answered {
                     self.confirming -= 1;
@@ -1367,6 +1380,10 @@ impl Controller {
                     Ok(false) => self.message("削除しました"),
                     Ok(true) => self.message("削除は中止またはスキップを含みます"),
                     Err(e) => self.fail(format!("削除できません: {e}")),
+                }
+                // Even a cancelled or failed Shell operation may have deleted some items.
+                if let Some(origin) = origin {
+                    self.invalidate_search(origin.pane, &origin.dir, origin.search_root.as_deref());
                 }
                 self.refresh_shown(None);
             }
@@ -2296,6 +2313,11 @@ impl Controller {
             self.message("項目が選択されていません");
             return;
         }
+        let origin = DeleteOrigin {
+            pane: p,
+            dir: self.data(p).dir.clone(),
+            search_root: self.panes[p].found.as_ref().map(|found| found.root.clone()),
+        };
         let panes: Vec<_> = self
             .panes
             .iter()
@@ -2329,11 +2351,19 @@ impl Controller {
                     yes.store(true, Ordering::Relaxed);
                     post(Reply::Deleting);
                 });
-                post(Reply::Deleted(result, answered.load(Ordering::Relaxed)))
+                post(Reply::Deleted {
+                    origin: Some(origin),
+                    result,
+                    answered: answered.load(Ordering::Relaxed),
+                })
             })
         });
         if let Err(error) = worker {
-            self.handle(Reply::Deleted(Err(error.to_string()), false));
+            self.handle(Reply::Deleted {
+                origin: None,
+                result: Err(error.to_string()),
+                answered: false,
+            });
         }
     }
     fn key(&mut self, p: usize, event: slint::language::KeyEvent) -> bool {
