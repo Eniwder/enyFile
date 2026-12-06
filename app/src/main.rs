@@ -100,7 +100,7 @@ struct DeleteChanges {
 }
 enum Reply {
     /// Per-file icons (exe, lnk, ...) of the listing in this pane are ready.
-    Icons(usize),
+    Icons(usize, u64),
     Drives(Arc<Vec<Drive>>),
     Menu(ctxmenu::Response),
     /// Rename or creation done: (pane, folder, originating search root, result path).
@@ -211,10 +211,19 @@ fn end_session() {
 type IconRequest = icons::Key;
 
 struct Mail {
+    generation: u64,
     icons: Vec<IconRequest>,
     pending: Option<Job>,
     closed: bool,
     working: bool,
+}
+impl Mail {
+    fn can_load_icons(&self, generation: u64) -> bool {
+        self.generation == generation
+            && !self.closed
+            && self.pending.is_none()
+            && self.icons.is_empty()
+    }
 }
 /// One listing/sort worker per pane. A newer request replaces an unstarted older one.
 struct Worker {
@@ -226,8 +235,16 @@ impl Worker {
         Self::with_replies(pane, post)
     }
     fn with_replies(pane: usize, post: impl Fn(Reply) -> bool + Send + 'static) -> Self {
+        Self::with_icon_loader(pane, post, icons::ensure_entry)
+    }
+    fn with_icon_loader(
+        pane: usize,
+        post: impl Fn(Reply) -> bool + Send + 'static,
+        load_icon: impl Fn(&IconRequest) -> bool + Send + 'static,
+    ) -> Self {
         let mail = Arc::new((
             Mutex::new(Mail {
+                generation: 0,
                 icons: Vec::new(),
                 pending: None,
                 closed: false,
@@ -240,17 +257,15 @@ impl Worker {
             // File type names come from the Shell, which needs COM on this thread.
             let _com = shell::Apartment::new();
             let (lock, cv) = &*worker;
-            let load_icons = |requests: Vec<IconRequest>| {
+            let load_icons = |generation, requests: Vec<IconRequest>| {
                 let mut loaded = false;
                 for key in requests {
-                    let mail = lock.lock().unwrap();
-                    if mail.closed || mail.pending.is_some() || !mail.icons.is_empty() {
+                    if !lock.lock().unwrap().can_load_icons(generation) {
                         break;
                     }
-                    drop(mail);
-                    loaded |= icons::ensure_entry(&key);
+                    loaded |= load_icon(&key);
                 }
-                !loaded || post(Reply::Icons(pane))
+                !loaded || post(Reply::Icons(pane, generation))
             };
             loop {
                 let job = {
@@ -264,9 +279,10 @@ impl Worker {
                     }
                     m.working = true;
                     if m.pending.is_none() {
+                        let generation = m.generation;
                         let requests = std::mem::take(&mut m.icons);
                         drop(m);
-                        if !load_icons(requests) {
+                        if !load_icons(generation, requests) {
                             return;
                         }
                         continue;
@@ -350,16 +366,19 @@ impl Worker {
                             .wait_timeout_while(
                                 waiting,
                                 deadline.saturating_duration_since(Instant::now()),
-                                |m| m.pending.is_none() && m.icons.is_empty() && !m.closed,
+                                |m| m.can_load_icons(job.generation),
                             )
                             .unwrap()
                             .0;
-                        if waiting.pending.is_some() || waiting.closed {
+                        if waiting.pending.is_some()
+                            || waiting.closed
+                            || waiting.generation != job.generation
+                        {
                             break 'retry_types;
                         }
                         let requests = std::mem::take(&mut waiting.icons);
                         drop(waiting);
-                        if !load_icons(requests) {
+                        if !load_icons(job.generation, requests) {
                             return;
                         }
                         if Instant::now() >= deadline {
@@ -371,7 +390,7 @@ impl Worker {
                     }
                     let before = missing.len();
                     missing.retain(|(key, _)| icons::get(key).is_none());
-                    if missing.len() < before && !post(Reply::Icons(pane)) {
+                    if missing.len() < before && !post(Reply::Icons(pane, job.generation)) {
                         return;
                     }
                 }
@@ -415,14 +434,21 @@ impl Worker {
         lock.lock().unwrap().closed = true;
         cv.notify_one();
     }
-    fn request_icons(&self, icons: Vec<IconRequest>) {
+    fn request_icons(&self, generation: u64, icons: Vec<IconRequest>) {
         let (lock, cv) = &*self.mail;
-        lock.lock().unwrap().icons = icons;
+        let mut mail = lock.lock().unwrap();
+        // A replacement worker may start at generation zero after a listing timeout.
+        if generation < mail.generation {
+            return;
+        }
+        mail.generation = generation;
+        mail.icons = icons;
         cv.notify_one();
     }
     fn submit(&self, job: Job) {
         let (lock, cv) = &*self.mail;
         let mut mail = lock.lock().unwrap();
+        mail.generation = job.generation;
         mail.pending = Some(job);
         mail.icons.clear();
         cv.notify_one();
@@ -470,6 +496,12 @@ struct Pane {
     found: Option<Found>,
     /// Where the cursor was at the last paint (listing, cursor, ".." / drive / gap, page).
     painted: Cell<Option<PaintState>>,
+}
+impl Pane {
+    fn invalidate_listing(&mut self) {
+        self.generation += 1;
+        self.worker.request_icons(self.generation, Vec::new());
+    }
 }
 /// "読み込み中…" waits this long: quick reloads (watch, after a delete) would only flicker.
 const BUSY_DELAY: Duration = Duration::from_millis(300);
@@ -685,7 +717,7 @@ impl Controller {
         }
         let comparing = matches!(pane.pending, Some(Mode::CompareRefresh));
         // Invalidate late replies; keep the last successful listing and its history.
-        pane.generation += 1;
+        pane.invalidate_listing();
         pane.pending = None;
         pane.stale = false;
         pane.deadline.stop();
@@ -698,6 +730,7 @@ impl Controller {
         } else {
             self.resume_compare_alignment(p);
         }
+        self.paint(p);
         recovery::record(format!(
             "listing timeout: pane={}, generation={generation}, worker_slot_available={can_retry}, last_folder={}",
             p + 1,
@@ -1019,7 +1052,12 @@ impl Controller {
             if self.panes[p].painted.replace(Some(cursor)) != Some(cursor) {
                 ui.invoke_hide_tip(p as i32);
             }
-            self.panes[p].worker.request_icons(model.page_icons());
+            let pane = &self.panes[p];
+            // Until the listing commits, repaint still sees the previous snapshot.
+            if pane.pending.is_none() && !pane.wsl_paused {
+                pane.worker
+                    .request_icons(pane.generation, model.page_icons());
+            }
             for i in 0..model.row_count() {
                 model.notify.row_changed(i);
             }
@@ -1418,7 +1456,11 @@ impl Controller {
                     self.refresh_changed_folders(&changes.changed, |_, _, _| Mode::Automatic);
                 }
             }
-            Reply::Icons(p) => self.repaint(p),
+            Reply::Icons(p, generation) => {
+                if self.panes[p].generation == generation {
+                    self.repaint(p);
+                }
+            }
             Reply::Drives(_) if self.demo => {}
             Reply::Drives(drives) => self.set_drives(drives),
             Reply::Menu(ctxmenu::Response { pane: p, outcome }) => {
@@ -1536,6 +1578,7 @@ impl Controller {
                     return;
                 }
                 self.resume_compare_alignment(p);
+                self.paint(p);
                 self.fail(format!("フォルダを開けません: {e}"));
                 return;
             }
@@ -3617,6 +3660,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_discards_unstarted_icons_from_the_previous_listing() {
+        let wait = Duration::from_secs(10);
+        let (reply_tx, replies) = mpsc::channel();
+        let (loaded_tx, loaded) = mpsc::channel();
+        let (finish_old, old_loading) = mpsc::channel();
+        let (publish_listing, listing_waiting) = mpsc::channel();
+        let first = icons::type_key("old-first", false);
+        let first_to_load = Mutex::new(Some(first.clone()));
+        let worker = Worker::with_icon_loader(
+            0,
+            move |reply| {
+                let listing = matches!(reply, Reply::Listing(..));
+                if reply_tx.send(reply).is_err() {
+                    return false;
+                }
+                !listing || listing_waiting.recv_timeout(wait).is_ok()
+            },
+            move |key| {
+                loaded_tx.send(key.clone()).unwrap();
+                let mut first = first_to_load.lock().unwrap();
+                if first.as_ref() == Some(key) {
+                    *first = None;
+                    old_loading.recv_timeout(wait).unwrap();
+                }
+                true
+            },
+        );
+
+        let old = icons::type_key("old-remaining", false);
+        let current = icons::type_key("current", false);
+        worker.request_icons(1, vec![first.clone(), old.clone()]);
+        assert_eq!(loaded.recv_timeout(wait).unwrap(), first);
+
+        worker.submit(Job {
+            progress: Arc::new(Mutex::new(Instant::now())),
+            generation: 2,
+            path: PathBuf::new(),
+            source: Some(Arc::new(Snapshot::default())),
+            column: 0,
+            descending: false,
+            show_hidden: false,
+            filter: None,
+            automatic: false,
+        });
+        finish_old.send(()).unwrap();
+        assert!(matches!(replies.recv_timeout(wait), Ok(Reply::Icons(0, 1))));
+        assert!(matches!(
+            replies.recv_timeout(wait),
+            Ok(Reply::Listing(0, 2, Ok(_)))
+        ));
+
+        // The other pane can still request the same key from its unchanged listing.
+        let (other_tx, other_loaded) = mpsc::channel();
+        let other =
+            Worker::with_icon_loader(1, |_| true, move |key| other_tx.send(key.clone()).is_ok());
+        other.request_icons(1, vec![old.clone()]);
+
+        // The worker took the listing job, but the UI has not applied its reply yet.
+        worker.request_icons(1, vec![old.clone()]);
+        assert!(worker.mail.0.lock().unwrap().icons.is_empty());
+        worker.request_icons(2, vec![current.clone()]);
+        publish_listing.send(()).unwrap();
+        assert_eq!(loaded.recv_timeout(wait).unwrap(), current);
+        assert!(matches!(replies.recv_timeout(wait), Ok(Reply::Icons(0, 2))));
+        assert_eq!(other_loaded.recv_timeout(wait).unwrap(), old);
+    }
 
     #[test]
     fn listing_worker_recovers_with_at_most_one_retiring_worker() {

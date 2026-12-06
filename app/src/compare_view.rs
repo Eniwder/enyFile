@@ -131,7 +131,7 @@ impl Controller {
         for p in c.panes {
             let pane = &mut self.panes[p];
             if matches!(pane.pending, Some(Mode::CompareRefresh)) {
-                pane.generation += 1;
+                pane.invalidate_listing();
                 pane.pending = None;
                 pane.stale = false;
                 pane.deadline.stop();

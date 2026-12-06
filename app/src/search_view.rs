@@ -433,7 +433,7 @@ impl Controller {
             }
         }
         // A sort in flight is of the old results: its reply is dropped by the new generation.
-        pane.generation += 1;
+        pane.invalidate_listing();
         pane.pending = None;
         pane.stale = false;
         match &mut pane.found {

@@ -2,7 +2,6 @@
 //! everything that touches the file system or another process runs on its own STA thread.
 #[cfg(test)]
 mod clipboard_tests;
-mod delete_diagnostics;
 use std::{
     collections::HashSet,
     ffi::OsString,
@@ -711,12 +710,18 @@ pub fn cursor_in(hwnd: HWND) -> (i32, i32) {
     (point.x, point.y)
 }
 fn finish(op: &IFileOperation) -> Result<bool, String> {
+    finish_reported(op, |_, _| {})
+}
+
+fn finish_reported(
+    op: &IFileOperation,
+    report: impl FnOnce(HRESULT, Option<bool>),
+) -> Result<bool, String> {
     unsafe {
         let performed = op.PerformOperations();
-        let aborted = op
-            .GetAnyOperationsAborted()
-            .map(|b| b.as_bool())
-            .unwrap_or(true);
+        let aborted = op.GetAnyOperationsAborted().ok().map(|b| b.as_bool());
+        report(performed.as_ref().err().map_or(S_OK, |e| e.code()), aborted);
+        let aborted = aborted.unwrap_or(true);
         match performed {
             Err(e) if !aborted => Err(e.to_string()),
             _ => Ok(aborted),
@@ -725,16 +730,10 @@ fn finish(op: &IFileOperation) -> Result<bool, String> {
 }
 
 struct DeleteProgress {
+    operation: std::thread::ThreadId,
     confirmed: Box<dyn Fn() + Send + Sync>,
-    selected: HashSet<PathBuf>,
-    watch: delete_diagnostics::Watch,
 }
 
-/// Notes items the copy engine left out: an error the user skipped in its own dialog, which
-/// it does not count as aborting. The callback runs before each item is deleted: Windows asks
-/// its own confirmation first, so the first call means the user said yes.
-/// Thread safe, though the copy engine calls it on the thread running the operation:
-/// `implement` does not require it, so nothing would catch a call from another thread.
 #[derive(Clone)]
 pub struct PasteDestinations {
     root: Arc<PathBuf>,
@@ -800,11 +799,9 @@ impl IFileOperationProgressSink_Impl for OperationProgress_Impl {
     }
     fn FinishOperations(&self, hr: HRESULT) -> windows::core::Result<()> {
         if let Some(deleting) = &self.deleting {
-            deleting.watch.stop();
             crate::recovery::record(format!(
                 "delete: Shell finished; thread={:?} HRESULT=0x{:08X}",
-                std::thread::current().id(),
-                hr.0 as u32
+                deleting.operation, hr.0 as u32
             ));
         }
         Ok(())
@@ -855,18 +852,9 @@ impl IFileOperationProgressSink_Impl for OperationProgress_Impl {
     ) -> windows::core::Result<()> {
         self.transferred(hr, created, hr == S_OK)
     }
-    fn PreDeleteItem(&self, _: u32, item: Item) -> windows::core::Result<()> {
+    fn PreDeleteItem(&self, _: u32, _: Item) -> windows::core::Result<()> {
         if let Some(deleting) = &self.deleting {
             (deleting.confirmed)();
-            if let Some(item) = item.as_ref() {
-                let path = diagnostic_item_path(item);
-                deleting.watch.track(&path);
-                // Recursive deletion also calls this for descendants. Probe only the
-                // items added to the operation, and keep diagnostics for actual failures.
-                if deleting.selected.contains(Path::new(&path)) {
-                    delete_diagnostics::inspect(&path, "before", false);
-                }
-            }
         }
         Ok(())
     }
@@ -877,24 +865,21 @@ impl IFileOperationProgressSink_Impl for OperationProgress_Impl {
         hr: HRESULT,
         _: Item,
     ) -> windows::core::Result<()> {
-        if let Some(deleting) = &self.deleting {
+        if let Some(deleting) = &self.deleting
+            && (hr.is_err() || hr == COPYENGINE_S_USER_IGNORED)
+        {
             let path = item
                 .as_ref()
                 .map(diagnostic_item_path)
                 .unwrap_or_else(|| "<null item>".into());
-            deleting.watch.clear(&path);
-            if hr.is_ok() && hr != COPYENGINE_S_USER_IGNORED {
-                return self.note(hr);
-            }
             // The copy engine can report this only after its retry/skip dialog closes.
             // Do not interpret this timestamp as the moment the lock was acquired.
-            crate::recovery::checkpoint(format!(
+            crate::recovery::record(format!(
                 "delete: item failed/skipped; thread={:?} path={path:?} HRESULT=0x{:08X} error={}",
-                std::thread::current().id(),
+                deleting.operation,
                 hr.0 as u32,
                 windows::core::Error::from_hresult(hr)
             ));
-            delete_diagnostics::inspect(&path, "after-failure", true);
         }
         self.note(hr)
     }
@@ -1430,7 +1415,12 @@ pub fn delete(
         "delete: requested; thread={:?} permanent={permanent} paths={paths:?}",
         std::thread::current().id()
     ));
-    let result = delete_inner(paths, permanent, deleting);
+    let flags = if permanent {
+        FOF_WANTNUKEWARNING
+    } else {
+        FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0)
+    };
+    let result = delete_inner(paths, flags, deleting);
     crate::recovery::checkpoint(format!(
         "delete: returned; thread={:?} elapsed_ms={} result={result:?}",
         std::thread::current().id(),
@@ -1441,35 +1431,30 @@ pub fn delete(
 
 fn delete_inner(
     paths: &[PathBuf],
-    permanent: bool,
+    flags: FILEOPERATION_FLAGS,
     deleting: impl Fn() + Send + Sync + 'static,
 ) -> Result<bool, String> {
     let _ole = Apartment::new()?;
-    let flags = if permanent {
-        FOF_WANTNUKEWARNING
-    } else {
-        FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0)
-    };
     let op = operation(flags)?;
+    let operation = std::thread::current().id();
+    // The first PreDeleteItem is delivered after the Shell's confirmation.
     let once = AtomicBool::new(false);
     let deleting = move || {
         if !once.swap(true, Ordering::Relaxed) {
             crate::recovery::record(format!(
                 "delete: confirmation accepted; thread={:?}",
-                std::thread::current().id()
+                operation
             ));
             deleting();
         }
     };
-    let progress = DeleteProgress {
-        confirmed: Box::new(deleting),
-        selected: paths.iter().map(|path| shell_path(path)).collect(),
-        watch: delete_diagnostics::Watch::start(),
-    };
     let missed = Arc::new(AtomicBool::new(false));
     let sink: IFileOperationProgressSink = OperationProgress {
         missed: missed.clone(),
-        deleting: Some(progress),
+        deleting: Some(DeleteProgress {
+            operation,
+            confirmed: Box::new(deleting),
+        }),
         ..Default::default()
     }
     .into();
@@ -1480,7 +1465,13 @@ fn delete_inner(
                 .map_err(|e| e.to_string())?;
         }
     }
-    Ok(finish(&op)? || missed.load(Ordering::Relaxed))
+    let aborted = finish_reported(&op, |hr, aborted| {
+        crate::recovery::record(format!(
+            "delete: PerformOperations; thread={:?} HRESULT=0x{:08X} aborted={aborted:?}",
+            operation, hr.0 as u32,
+        ));
+    })?;
+    Ok(aborted || missed.load(Ordering::Relaxed))
 }
 
 /// Starts in the file's own folder, as from Explorer: without it a .bat or .exe would run in
@@ -2299,6 +2290,52 @@ mod tests {
             std::fs::write(&path, file).unwrap();
         }
         root
+    }
+
+    #[test]
+    fn delete_reports_partial_success_and_keeps_the_locked_item() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tree(
+            "delete-partial",
+            &["selected/a-free.txt", "selected/z-held.txt", "outside.txt"],
+        );
+        let selected = root.join("selected");
+        let held_path = selected.join("z-held.txt");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&held_path)
+            .unwrap();
+        let flags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let callback = confirmed.clone();
+        let partial = delete_inner(std::slice::from_ref(&selected), flags, move || {
+            assert!(!callback.swap(true, Ordering::Relaxed));
+        });
+        assert_eq!(partial, Ok(true));
+        assert!(confirmed.load(Ordering::Relaxed));
+        assert!(!selected.join("a-free.txt").exists());
+        assert_eq!(std::fs::read(&held_path).unwrap(), b"selected/z-held.txt");
+
+        drop(held);
+        assert_eq!(
+            delete_inner(std::slice::from_ref(&selected), flags, || {}),
+            Ok(false)
+        );
+        assert!(!selected.exists());
+        assert_eq!(
+            std::fs::read(root.join("outside.txt")).unwrap(),
+            b"outside.txt"
+        );
+        assert!(
+            delete_inner(&[root.join("outside.txt.")], flags, || {
+                panic!("invalid path must fail before deletion");
+            })
+            .is_err()
+        );
+        assert!(root.join("outside.txt").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(dir)
