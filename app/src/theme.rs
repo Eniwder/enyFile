@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 /// Base colors: (config key, label in the settings, default).
 pub const BASE: &[(&str, &str, &str)] = &[
-    ("pane", "背景", "#2d2d2d"),
+    ("pane", "背景", "#202020"),
     ("text", "前景", "#dcdcdc"),
     ("folder-text", "フォルダ", "#e8e8e8"),
     ("drive-text", "ドライブ", "#64a8ee"),
