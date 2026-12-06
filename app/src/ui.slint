@@ -731,9 +731,14 @@ component Pane inherits Rectangle {
                         font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
                     }
                 }
-                if root.info.duplicates != "" : Text {
-                    min-width: 22px; text: row.duplicate-mark; color: item.fg;
-                    font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
+                if root.info.duplicates != "" : Rectangle {
+                    property <bool> numbered: row.duplicate-mark != "" && row.duplicate-mark != "…";
+                    width: max(22px, duplicate-label.preferred-width + 4px);
+                    background: self.numbered ? Theme.diff-change-bg : transparent;
+                    duplicate-label := Text {
+                        text: row.duplicate-mark; color: parent.numbered ? Theme.text : item.fg;
+                        font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
+                    }
                 }
                 Rectangle {
                     width: 16px;
@@ -1297,7 +1302,7 @@ component SettingsDialog inherits Rectangle {
     in-out property <int> window-opacity;
     in property <string> app-version;
     in-out property <bool> search-links;
-    in-out property <int> duplicates-exact;
+    in-out property <bool> duplicates-exact;
     in-out property <bool> pane-drag-drop;
     in-out property <bool> intra-pane-move;
     in-out property <bool> drives-in-toolbar;
@@ -1519,11 +1524,8 @@ component SettingsDialog inherits Rectangle {
                                 CheckBox { text: "同じペインのフォルダへのドラッグ移動を有効にする"; checked <=> root.intra-pane-move; }
                                 CheckBox { text: "ペイン間のドラッグ＆ドロップを有効にする"; checked <=> root.pane-drag-drop; }
                                 Text { text: "外部アプリとのドラッグ＆ドロップは常に有効です。"; color: Theme.dim; wrap: word-wrap; }
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    Text { text: "重複検査 (Ctrl+D)"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                                    ComboBox { model: ["簡易（既定）", "精密（SHA-256）"]; current-index <=> root.duplicates-exact; }
-                                }
+                                Text { text: "重複検査 (Ctrl+D)"; font-weight: 700; color: Theme.text; }
+                                CheckBox { text: "SHA-256 で精密に確認する"; checked <=> root.duplicates-exact; }
                                 Text { text: "フォルダ以下の検索 (Ctrl+Alt+Shift+F)"; font-weight: 700; color: Theme.text; }
                                 CheckBox { text: "ジャンクションとシンボリックリンクの先も検索する"; checked <=> root.search-links; }
                                 Text {
@@ -1804,7 +1806,7 @@ export component App inherits Window {
     // Shown in the font sample of the settings dialog.
     in property <string> app-version;
     in-out property <bool> settings-search-links;
-    in-out property <int> settings-duplicates-exact;
+    in-out property <bool> settings-duplicates-exact;
     in-out property <bool> settings-pane-drag-drop;
     in-out property <bool> settings-intra-pane-move;
     in-out property <bool> settings-drives-in-toolbar;
