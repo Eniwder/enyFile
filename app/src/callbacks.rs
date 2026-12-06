@@ -327,7 +327,7 @@ pub(super) fn register_input_and_close(ui: &App, controller: &Rc<RefCell<Control
     }
     {
         let c = controller.clone();
-        ui.on_props_hash_key(move || c.borrow_mut().props_hash_key());
+        ui.on_props_hash_key(move |force| c.borrow_mut().props_hash_key(force));
     }
     {
         let c = controller.clone();

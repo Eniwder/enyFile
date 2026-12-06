@@ -30,6 +30,10 @@ pub fn ident(path: &Path) -> Option<Ident> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(path)
         .ok()?;
+    ident_for_file(&file)
+}
+
+pub(crate) fn ident_for_file(file: &fs::File) -> Option<Ident> {
     let handle = HANDLE(file.as_raw_handle());
     // SAFETY: file owns the handle for both calls and each buffer has the exact API layout.
     unsafe {

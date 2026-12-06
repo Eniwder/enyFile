@@ -233,7 +233,7 @@ component PropsDialog inherits FocusScope {
     callback close();
     callback copy();
     callback copy-path();
-    callback hash-key();
+    callback hash-key(bool);
     callback windows();
     // In visual order: path, hash (when available), copy, Windows properties, close.
     property <int> selected-button: 4;
@@ -245,16 +245,17 @@ component PropsDialog inherits FocusScope {
     }
     function activate-button() {
         if root.selected-button == 0 { root.copy-path(); }
-        else if root.selected-button == 1 { root.hash-key(); }
+        else if root.selected-button == 1 { root.hash-key(false); }
         else if root.selected-button == 2 { root.copy(); }
         else if root.selected-button == 3 { root.windows(); }
         else { root.close(); }
     }
     focus-on-click: false;
     // The label column, wide enough for the longest label at the chosen font size.
-    property <length> label-w: max(76px, label-probe.preferred-width, date-probe.preferred-width);
+    property <length> label-w: max(76px, label-probe.preferred-width, date-probe.preferred-width, sha-probe.preferred-width);
     label-probe := Text { text: "バージョン"; visible: false; }
     date-probe := Text { text: "更新日時"; visible: false; }
+    sha-probe := Text { text: "SHA-256（キャッシュ）"; visible: false; }
     Rectangle { width: parent.width; height: parent.height; background: #00000066; }
     TouchArea { }
     function handle-key(e: KeyEvent) -> EventResult {
@@ -265,7 +266,7 @@ component PropsDialog inherits FocusScope {
         if e.text == Key.RightArrow || e.text == Key.DownArrow { root.move-button(1); return accept; }
         if e.text == Key.Return || e.text == " " { root.activate-button(); return accept; }
         if e.text.to-lowercase() == "c" { root.copy(); return accept; }
-        if e.text.to-lowercase() == "h" { root.hash-key(); return accept; }
+        if e.text.to-lowercase() == "h" { root.hash-key(e.modifiers.shift); return accept; }
         if e.text.to-lowercase() == "w" { root.windows(); return accept; }
         return reject;
     }
@@ -333,10 +334,11 @@ component PropsDialog inherits FocusScope {
             Rectangle { height: 10px; }
             HorizontalLayout {
                 spacing: 6px; alignment: end;
+                if root.hash == 2 : Text { text: "再計算 Shift+H"; color: Theme.dim; vertical-alignment: center; }
                 if root.hash != 0 : DialogButton {
                     text: root.hash == 1 ? "SHA-256 を計算(H)" : "SHA-256 をコピー(H)";
                     keyboard-selected: root.has-focus && root.selected-button == 1;
-                    clicked => { root.hash-key(); }
+                    clicked => { root.hash-key(false); }
                 }
                 DialogButton { text: "すべてコピー(C)"; keyboard-selected: root.has-focus && root.selected-button == 2; clicked => { root.copy(); } }
                 DialogButton { text: "Windows のプロパティ(W)"; keyboard-selected: root.has-focus && root.selected-button == 3; clicked => { root.windows(); } }
@@ -1864,7 +1866,7 @@ export component App inherits Window {
     callback props-close();
     callback props-copy();
     callback props-copy-path();
-    callback props-hash-key();
+    callback props-hash-key(bool);
     callback props-windows();
     public function focus-props() { props-dialog.open(); }
     // The agent's memory file changed: accept or put back.
@@ -2606,7 +2608,7 @@ export component App inherits Window {
         close => { root.props-close(); }
         copy => { root.props-copy(); }
         copy-path => { root.props-copy-path(); }
-        hash-key => { root.props-hash-key(); }
+        hash-key(force) => { root.props-hash-key(force); }
         windows => { root.props-windows(); }
     }
     bookmark-dialog := BookmarkDialog {

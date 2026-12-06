@@ -5,12 +5,17 @@
 //! SHA-256 is Windows' own (CNG, bcrypt.dll), so no hashing crate to keep up to date.
 use super::*;
 use std::{
+    collections::VecDeque,
     io::Read,
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
     },
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 use windows::{
@@ -30,6 +35,7 @@ use windows::{
 
 /// Read on a worker thread: the item and its streams may sit on a slow drive.
 pub struct Info {
+    cached_sha256: Option<String>,
     pub directory: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
@@ -69,7 +75,7 @@ pub enum Measuring {
 }
 pub enum Hashing {
     Progress(u64, u64),
-    Done(String),
+    Done(String, bool),
     Failed(String),
 }
 
@@ -94,6 +100,7 @@ pub fn read(path: &Path) -> Result<Info, String> {
         .then(|| zone(path))
         .flatten();
     Ok(Info {
+        cached_sha256: None,
         directory: meta.is_dir(),
         size: meta.len(),
         modified: meta.modified().ok(),
@@ -330,7 +337,8 @@ fn check(status: windows::Win32::Foundation::NTSTATUS) -> Result<(), String> {
 }
 /// SHA-256 of the file as lowercase hex; Ok(None) when cancelled. `progress` gets the bytes
 /// read so far after each chunk and stops the work by returning false.
-pub fn sha256(
+#[cfg(test)]
+fn sha256(
     path: &Path,
     cancel: &AtomicBool,
     mut progress: impl FnMut(u64) -> bool,
@@ -338,13 +346,23 @@ pub fn sha256(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
+    hash_file(&mut open_hash_file(path)?, cancel, &mut progress)
+}
+
+fn open_hash_file(path: &Path) -> Result<std::fs::File, String> {
     const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-    // Shares read, write and delete (Rust's default): hashing never locks the file.
-    let mut file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
         .open(path)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+fn hash_file(
+    file: &mut std::fs::File,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(u64) -> bool,
+) -> Result<Option<String>, String> {
     let mut handle = BCRYPT_HASH_HANDLE::default();
     check(unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut handle, None, None, 0) })?;
     let hash = Hash(handle);
@@ -388,8 +406,135 @@ enum HashState {
     /// The data is in the cloud: hashing would download it, so it waits for H.
     Waiting,
     Running(u64, u64),
-    Done(String),
+    Done(String, bool),
     Failed(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ShaStamp {
+    identity: crate::pathid::Ident,
+    size: u64,
+    written: i64,
+    changed: i64,
+}
+
+impl ShaStamp {
+    fn read(file: &std::fs::File) -> Option<Self> {
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+        let identity = crate::pathid::ident_for_file(file)?;
+        let mut basic = FILE_BASIC_INFO::default();
+        // SAFETY: the file owns the handle and the output matches FileBasicInfo.
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        }
+        .ok()?;
+        let metadata = file.metadata().ok()?;
+        (metadata.is_file() && basic.ChangeTime != 0).then_some(Self {
+            identity,
+            size: metadata.len(),
+            written: basic.LastWriteTime,
+            changed: basic.ChangeTime,
+        })
+    }
+
+    fn at_path(path: &Path) -> Option<Self> {
+        use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        Self::read(
+            &std::fs::OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .custom_flags(0x0010_0000) // FILE_FLAG_OPEN_NO_RECALL
+                .open(path)
+                .ok()?,
+        )
+    }
+}
+
+#[derive(Default)]
+struct ShaCache(VecDeque<ShaEntry>);
+
+struct ShaEntry {
+    path: PathBuf,
+    stamp: ShaStamp,
+    request: u64,
+    hex: String,
+}
+
+impl ShaCache {
+    fn get(&mut self, path: &Path, stamp: &ShaStamp) -> Option<String> {
+        let index = self
+            .0
+            .iter()
+            .position(|entry| entry.path == path && &entry.stamp == stamp)?;
+        let entry = self.0.remove(index)?;
+        let hex = entry.hex.clone();
+        self.0.push_back(entry);
+        Some(hex)
+    }
+
+    fn insert(&mut self, entry: ShaEntry) {
+        if let Some(index) = self.0.iter().position(|old| old.path == entry.path) {
+            if self.0[index].request > entry.request {
+                return;
+            }
+            self.0.remove(index);
+        }
+        if self.0.len() == 100 {
+            self.0.pop_front();
+        }
+        self.0.push_back(entry);
+    }
+}
+
+fn sha_cache() -> &'static Mutex<ShaCache> {
+    static CACHE: OnceLock<Mutex<ShaCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
+
+fn cached_sha256(
+    cache: &Mutex<ShaCache>,
+    path: &Path,
+    force: bool,
+    cancel: &AtomicBool,
+    progress: impl FnMut(u64) -> bool,
+) -> Result<Option<(String, bool)>, String> {
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
+    let mut file = open_hash_file(path)?;
+    let before = ShaStamp::read(&file);
+    if !force
+        && let Some(stamp) = &before
+        && let Some(hex) = cache.lock().unwrap().get(path, stamp)
+    {
+        return Ok(Some((hex, true)));
+    }
+    let Some(hex) = hash_file(&mut file, cancel, progress)? else {
+        return Ok(None);
+    };
+    if let Some(stamp) = before {
+        if ShaStamp::read(&file).as_ref() != Some(&stamp)
+            || ShaStamp::at_path(path).as_ref() != Some(&stamp)
+        {
+            return Err("計算中にファイルが変更されたか、確認できなくなりました".into());
+        }
+        let mut cache = cache.lock().unwrap();
+        if !cancel.load(Ordering::Relaxed) {
+            cache.insert(ShaEntry {
+                path: path.to_owned(),
+                stamp,
+                request,
+                hex: hex.clone(),
+            });
+        }
+    }
+    Ok((!cancel.load(Ordering::Relaxed)).then_some((hex, false)))
 }
 
 enum UsageState {
@@ -534,13 +679,25 @@ impl Controller {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let info = read(&path);
+            let mut info = read(&path);
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             let directory = matches!(&info, Ok(info) if info.directory);
+            if let Ok(info) = &mut info
+                && !info.directory
+            {
+                info.cached_sha256 = ShaStamp::at_path(&path)
+                    .and_then(|stamp| sha_cache().lock().unwrap().get(&path, &stamp));
+            }
             let start = match &info {
-                Ok(info) if !info.directory && info.attributes & REMOTE == 0 => Some(info.size),
+                Ok(info)
+                    if !info.directory
+                        && info.attributes & REMOTE == 0
+                        && info.cached_sha256.is_none() =>
+                {
+                    Some(info.size)
+                }
                 _ => None,
             };
             if !post(Reply::Props(id, info)) {
@@ -549,7 +706,7 @@ impl Controller {
             if directory {
                 usage_job(id, &path, &cancel);
             } else if let Some(total) = start {
-                hash_job(id, &path, total, &cancel);
+                hash_job(id, &path, total, &cancel, false);
             }
         });
         // Shown once the item is read, at its full height (not growing as it fills in);
@@ -612,6 +769,7 @@ impl Controller {
         };
         props.hash = match &info {
             Ok(info) if info.directory => HashState::None,
+            Ok(info) if let Some(hex) = &info.cached_sha256 => HashState::Done(hex.clone(), true),
             Ok(info) if info.attributes & REMOTE != 0 => HashState::Waiting,
             Ok(info) => HashState::Running(0, info.size),
             Err(_) => HashState::None,
@@ -629,7 +787,7 @@ impl Controller {
         };
         props.hash = match hashing {
             Hashing::Progress(done, total) => HashState::Running(done, total),
-            Hashing::Done(hex) => HashState::Done(hex),
+            Hashing::Done(hex, cached) => HashState::Done(hex, cached),
             Hashing::Failed(e) => HashState::Failed(e),
         };
         self.props_rows();
@@ -646,30 +804,34 @@ impl Controller {
         self.props_rows();
     }
     /// H: start the hash of a cloud file, or copy a finished one.
-    pub(super) fn props_hash_key(&mut self) {
+    pub(super) fn props_hash_key(&mut self, recalculate: bool) {
         let Some(props) = self.props.as_mut() else {
             return;
         };
         match &props.hash {
-            HashState::Waiting => {
-                let size = props
-                    .info
-                    .as_ref()
-                    .and_then(|i| i.as_ref().ok())
-                    .map_or(0, |i| i.size);
-                props.hash = HashState::Running(0, size);
-                let (id, path, cancel) = (props.id, props.path.clone(), props.cancel.clone());
-                self.props_workers
-                    .submit(move || hash_job(id, &path, size, &cancel));
-                self.props_rows();
-            }
-            HashState::Done(hex) => {
+            HashState::Waiting => self.props_recalculate(),
+            HashState::Done(..) | HashState::Failed(_) if recalculate => self.props_recalculate(),
+            HashState::Done(hex, _) => {
                 let hex = hex.clone();
                 self.clipboard_text(&hex, "SHA-256 をコピーしました");
             }
             _ => {}
         }
     }
+    fn props_recalculate(&mut self) {
+        let props = self.props.as_mut().unwrap();
+        let size = props
+            .info
+            .as_ref()
+            .and_then(|info| info.as_ref().ok())
+            .map_or(0, |info| info.size);
+        props.hash = HashState::Running(0, size);
+        let (id, path, cancel) = (props.id, props.path.clone(), props.cancel.clone());
+        self.props_workers
+            .submit(move || hash_job(id, &path, size, &cancel, true));
+        self.props_rows();
+    }
+
     pub(super) fn props_copy_path(&self) {
         let Some(props) = &self.props else { return };
         self.clipboard_text(&pathinput::display(&props.path), "パスをコピーしました");
@@ -799,14 +961,21 @@ impl Controller {
                     false,
                 ))
             }
-            HashState::Done(hex) => Some((hex.clone(), true)),
+            HashState::Done(hex, _) => Some((hex.clone(), true)),
             HashState::Failed(e) => Some((format!("計算できません: {e}"), false)),
         };
         if let Some((value, finished)) = sha {
             rows.push(PropRow {
                 mono: finished,
                 dim: !finished,
-                ..row("SHA-256", value)
+                ..row(
+                    if matches!(props.hash, HashState::Done(_, true)) {
+                        "SHA-256（キャッシュ）"
+                    } else {
+                        "SHA-256"
+                    },
+                    value,
+                )
             });
         }
         let streams: Vec<String> = info
@@ -828,7 +997,7 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else { return };
         let hash = match self.props.as_ref().map(|p| &p.hash) {
             Some(HashState::Waiting) => 1,
-            Some(HashState::Done(_)) => 2,
+            Some(HashState::Done(..)) => 2,
             _ => 0,
         };
         ui.set_props_hash(hash);
@@ -841,9 +1010,9 @@ fn visible_path(path: &Path) -> String {
 }
 
 /// Reports progress at most every 100 ms; stops when cancelled or the app is gone.
-fn hash_job(id: u64, path: &Path, total: u64, cancel: &AtomicBool) {
+fn hash_job(id: u64, path: &Path, total: u64, cancel: &AtomicBool, force: bool) {
     let mut last = Instant::now();
-    let result = sha256(path, cancel, |done| {
+    let result = cached_sha256(sha_cache(), path, force, cancel, |done| {
         if last.elapsed() < Duration::from_millis(100) {
             return true;
         }
@@ -852,7 +1021,7 @@ fn hash_job(id: u64, path: &Path, total: u64, cancel: &AtomicBool) {
         !cancel.load(Ordering::Relaxed) && post(Reply::Hash(id, Hashing::Progress(done, total)))
     });
     let hashing = match result {
-        Ok(Some(hex)) => Hashing::Done(hex),
+        Ok(Some((hex, cached))) => Hashing::Done(hex, cached),
         Ok(None) => return,
         Err(e) => Hashing::Failed(e),
     };
@@ -966,6 +1135,80 @@ mod tests {
         );
         assert_eq!(parse_zone(b"garbage\0\xff"), Zone::default());
     }
+    #[test]
+    fn sha_cache_validates_files_and_bypasses_hits_on_request() {
+        let dir = std::env::temp_dir().join(format!("enyfile-sha-cache-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("file.txt");
+        let moved = dir.join("moved.txt");
+        let cache = Mutex::new(ShaCache::default());
+        let stop = AtomicBool::new(false);
+        std::fs::write(&path, b"initial").unwrap();
+        let calculate = |force| cached_sha256(&cache, &path, force, &stop, |_| true);
+        let (initial, cached) = calculate(false).unwrap().unwrap();
+        assert!(!cached);
+        assert_eq!(
+            cached_sha256(&cache, &path, false, &stop, |_| panic!(
+                "cache hit read data"
+            ))
+            .unwrap(),
+            Some((initial.clone(), true))
+        );
+        assert_eq!(calculate(true).unwrap(), Some((initial.clone(), false)));
+        std::fs::write(&path, b"modified content").unwrap();
+        assert_ne!(calculate(false).unwrap().unwrap().0, initial);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(calculate(false).is_err());
+        std::fs::write(&path, b"modified content").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(!calculate(false).unwrap().unwrap().1);
+        let count = cache.lock().unwrap().0[0].request;
+        assert!(
+            cached_sha256(&cache, &path, true, &stop, |_| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cached_sha256(&cache, &path, true, &stop, |_| {
+                std::fs::write(&path, b"changed during hash").unwrap();
+                true
+            })
+            .is_err()
+        );
+        assert_eq!(cache.lock().unwrap().0[0].request, count);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(moved).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn sha_cache_evicts_the_lru_and_preserves_newer_results() {
+        let stamp = ShaStamp::at_path(&std::env::current_exe().unwrap()).unwrap();
+        let mut cache = ShaCache::default();
+        let entry = |number: u32, request| ShaEntry {
+            path: number.to_string().into(),
+            stamp: stamp.clone(),
+            request,
+            hex: request.to_string(),
+        };
+        for number in 0..100 {
+            cache.insert(entry(number, 2));
+        }
+        let first = Path::new("0");
+        assert_eq!(cache.get(first, &stamp).as_deref(), Some("2"));
+        cache.insert(entry(100, 3));
+        cache.insert(entry(0, 1));
+        assert_eq!(cache.0.len(), 100);
+        assert!(cache.get(Path::new("1"), &stamp).is_none());
+        assert_eq!(cache.get(first, &stamp).as_deref(), Some("2"));
+    }
+
     #[test]
     fn sha256_streams_and_cancel() {
         let dir = std::env::temp_dir().join(format!("enyfile-props-{}", std::process::id()));
