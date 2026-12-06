@@ -2293,6 +2293,88 @@ mod tests {
     }
 
     #[test]
+    fn delete_callbacks_query_only_the_failed_item_in_their_operation() {
+        use std::{ffi::c_void, sync::atomic::AtomicUsize};
+        use windows::{
+            Win32::System::SystemServices::SFGAO_FLAGS,
+            core::{GUID, PWSTR, Ref},
+        };
+
+        #[windows::core::implement(IShellItem)]
+        struct ObservedItem(Arc<AtomicUsize>);
+
+        impl IShellItem_Impl for ObservedItem_Impl {
+            fn BindToHandler(
+                &self,
+                _: Ref<IBindCtx>,
+                _: *const GUID,
+                _: *const GUID,
+                _: *mut *mut c_void,
+            ) -> windows::core::Result<()> {
+                Err(E_NOTIMPL.into())
+            }
+            fn GetParent(&self) -> windows::core::Result<IShellItem> {
+                Err(E_NOTIMPL.into())
+            }
+            fn GetDisplayName(&self, _: SIGDN) -> windows::core::Result<PWSTR> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(E_NOTIMPL.into())
+            }
+            fn GetAttributes(&self, _: SFGAO_FLAGS) -> windows::core::Result<SFGAO_FLAGS> {
+                Err(E_NOTIMPL.into())
+            }
+            fn Compare(&self, _: Ref<IShellItem>, _: u32) -> windows::core::Result<i32> {
+                Err(E_NOTIMPL.into())
+            }
+        }
+
+        let item = || {
+            let queries = Arc::new(AtomicUsize::new(0));
+            let shell_item: IShellItem = ObservedItem(queries.clone()).into();
+            (shell_item, queries)
+        };
+        let delete_sink = || {
+            let missed = Arc::new(AtomicBool::new(false));
+            let sink: IFileOperationProgressSink = OperationProgress {
+                missed: missed.clone(),
+                deleting: Some(DeleteProgress {
+                    operation: std::thread::current().id(),
+                    confirmed: Box::new(|| {}),
+                }),
+                ..Default::default()
+            }
+            .into();
+            (sink, missed)
+        };
+        let (deleted, deleted_queries) = item();
+        let (locked, locked_queries) = item();
+        let (first, first_missed) = delete_sink();
+        let (second, second_missed) = delete_sink();
+
+        // SAFETY: all items and sinks stay alive for their synchronous callbacks.
+        unsafe {
+            first.PreDeleteItem(0, &deleted).unwrap();
+            second.PreDeleteItem(0, &locked).unwrap();
+            first
+                .PostDeleteItem(0, &deleted, S_OK, None::<&IShellItem>)
+                .unwrap();
+            assert_eq!(locked_queries.load(Ordering::Relaxed), 0);
+            second
+                .PostDeleteItem(
+                    0,
+                    &locked,
+                    COPYENGINE_E_SHARING_VIOLATION_SRC,
+                    None::<&IShellItem>,
+                )
+                .unwrap();
+        }
+        assert_eq!(deleted_queries.load(Ordering::Relaxed), 0);
+        assert_eq!(locked_queries.load(Ordering::Relaxed), 1);
+        assert!(!first_missed.load(Ordering::Relaxed));
+        assert!(second_missed.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn delete_reports_partial_success_and_keeps_the_locked_item() {
         use std::os::windows::fs::OpenOptionsExt;
 
