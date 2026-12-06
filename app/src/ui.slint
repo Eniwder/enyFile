@@ -666,7 +666,7 @@ component Pane inherits Rectangle {
         if root.info.filter != "" : Text { text: root.info.filter; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
         if root.info.compare != "" : Text { text: "   比較 "; color: Theme.text; vertical-alignment: center; }
         if root.info.compare != "" : Text { text: root.info.compare; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
-        if root.info.duplicates != "" : Text { text: "   重複 "; color: Theme.text; vertical-alignment: center; }
+        if root.info.duplicates != "" : Text { text: "   ファイル重複 "; color: Theme.text; vertical-alignment: center; }
         if root.info.duplicates != "" : Text { text: root.info.duplicates; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
         if root.info.search != "" : Text { text: "   検索 "; color: Theme.text; vertical-alignment: center; }
         if root.info.search != "" : Text { text: root.info.search; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
@@ -736,7 +736,8 @@ component Pane inherits Rectangle {
                     width: max(22px, duplicate-label.preferred-width + 4px);
                     background: self.numbered ? Theme.diff-change-bg : transparent;
                     duplicate-label := Text {
-                        text: row.duplicate-mark; color: parent.numbered ? Theme.text : item.fg;
+                        text: row.directory ? "—" : row.duplicate-mark;
+                        color: parent.numbered ? Theme.text : row.directory && !item.lit && !row.selected ? Theme.dim : item.fg;
                         font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
                     }
                 }
