@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "enyfile"
-version = "1.11.34"
+version = "1.11.35"
 dependencies = [
  "jiff",
  "parley",
