@@ -327,9 +327,12 @@ impl Drop for Hash {
         let _ = unsafe { BCryptDestroyHash(self.0) };
     }
 }
-fn check(status: windows::Win32::Foundation::NTSTATUS) -> Result<(), String> {
+fn check(status: windows::Win32::Foundation::NTSTATUS) -> std::io::Result<()> {
     if status.0 < 0 {
-        Err(format!("CNG エラー 0x{:08X}", status.0 as u32))
+        Err(std::io::Error::other(format!(
+            "CNG エラー 0x{:08X}",
+            status.0 as u32
+        )))
     } else {
         Ok(())
     }
@@ -345,7 +348,7 @@ fn sha256(
     if cancel.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    hash_file(&mut open_hash_file(path)?, cancel, &mut progress)
+    hash_file(&mut open_hash_file(path)?, cancel, &mut progress).map_err(|e| e.to_string())
 }
 
 fn open_hash_file(path: &Path) -> Result<std::fs::File, String> {
@@ -361,7 +364,7 @@ pub(super) fn hash_file(
     file: &mut std::fs::File,
     cancel: &AtomicBool,
     mut progress: impl FnMut(u64) -> bool,
-) -> Result<Option<String>, String> {
+) -> std::io::Result<Option<String>> {
     let mut handle = BCRYPT_HASH_HANDLE::default();
     check(unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut handle, None, None, 0) })?;
     let hash = Hash(handle);
@@ -375,7 +378,7 @@ pub(super) fn hash_file(
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e),
         };
         check(unsafe { BCryptHashData(hash.0, &buffer[..n], 0) })?;
         done += n as u64;
@@ -514,7 +517,7 @@ fn cached_sha256(
     {
         return Ok(Some((hex, true)));
     }
-    let Some(hex) = hash_file(&mut file, cancel, progress)? else {
+    let Some(hex) = hash_file(&mut file, cancel, progress).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
     if let Some(stamp) = before {

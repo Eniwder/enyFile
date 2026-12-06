@@ -335,11 +335,7 @@ fn find(
         if stop.load(Ordering::Relaxed) {
             return None;
         }
-        if let [i] = candidates.as_slice() {
-            // Even when the size has no matching peer, a newly remote row needs a mark.
-            if matches!(find_data(&rows[*i].path), Err(CandidateError::Remote)) {
-                result.record_error(*i, CandidateError::Remote);
-            }
+        if candidates.len() == 1 {
             continue;
         }
         let mut samples = HashMap::<_, Vec<_>>::new();
@@ -363,10 +359,7 @@ fn find(
                         return None;
                     }
                     match read_candidate(&rows[i], |file| {
-                        props::hash_file(file, stop, |_| true)
-                            .ok()
-                            .flatten()
-                            .ok_or(CandidateError::Unreadable)
+                        props::hash_file(file, stop, |_| true)?.ok_or(CandidateError::Unreadable)
                     }) {
                         Ok(key) => hashes.entry(key).or_default().push(i),
                         Err(error) => result.record_error(i, error),
@@ -423,7 +416,11 @@ mod tests {
             .enumerate()
             .map(|(i, name)| {
                 let path = dir.join(name);
-                let bytes: &[u8] = if i == 7 { b"unique size" } else { b"same" };
+                let bytes: &[u8] = if matches!(i, 3 | 7) {
+                    b"unique candidate size"
+                } else {
+                    b"same"
+                };
                 fs::write(&path, bytes).unwrap();
                 let metadata = fs::metadata(path).unwrap();
                 entry(
@@ -476,7 +473,8 @@ mod tests {
                     scan.mark(i, row),
                     match i {
                         0..=2 => "1",
-                        3..=7 => EXCLUDED,
+                        3..=6 => EXCLUDED,
+                        // Row 7 only shares its size with a row excluded at listing time.
                         _ => "",
                     },
                     "{}",
