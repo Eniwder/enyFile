@@ -4,6 +4,7 @@
 //! A folder's size is added up on a worker without entering junctions and symbolic links.
 //! SHA-256 is Windows' own (CNG, bcrypt.dll), so no hashing crate to keep up to date.
 use super::*;
+use crate::listing::REMOTE_CONTENT_ATTRIBUTES as REMOTE;
 use std::{
     collections::VecDeque,
     io::Read,
@@ -80,8 +81,6 @@ pub enum Hashing {
 }
 
 const ZONE_STREAM: &str = "Zone.Identifier";
-/// Attribute bits that mean the data is not on this machine: reading it downloads it.
-const REMOTE: u32 = 0x1000 | 0x40000 | 0x400000;
 
 pub fn read(path: &Path) -> Result<Info, String> {
     let own = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -443,11 +442,11 @@ impl ShaStamp {
     }
 
     fn at_path(path: &Path) -> Option<Self> {
-        use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL, FILE_READ_ATTRIBUTES};
         Self::read(
             &std::fs::OpenOptions::new()
                 .access_mode(FILE_READ_ATTRIBUTES.0)
-                .custom_flags(0x0010_0000) // FILE_FLAG_OPEN_NO_RECALL
+                .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
                 .open(path)
                 .ok()?,
         )

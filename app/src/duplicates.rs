@@ -1,9 +1,20 @@
-use crate::{Controller, Reply, compare, listing::Entry, post, props, rows::Snapshot};
+use crate::{
+    Controller, Reply, compare,
+    listing::{Entry, REMOTE_CONTENT_ATTRIBUTES},
+    post, props,
+    rows::Snapshot,
+    shell,
+};
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
     fs::{self, File},
     hash::Hasher,
     io::{self, Read, Seek, SeekFrom},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
     rc,
     sync::{
         Arc, Weak,
@@ -11,6 +22,19 @@ use std::{
     },
     thread::JoinHandle,
 };
+use windows::{
+    Win32::{
+        Foundation::ERROR_FILE_OFFLINE,
+        Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_OPEN_NO_RECALL, FindClose, FindFirstFileW, WIN32_FIND_DATAW,
+        },
+        System::SystemServices::IO_REPARSE_TAG_SYMLINK,
+    },
+    core::PCWSTR,
+};
+
+const EXCLUDED: &str = "—";
 
 #[derive(Default)]
 pub(super) struct ResultRows {
@@ -42,6 +66,9 @@ impl Scan {
     }
 
     pub(super) fn mark(&self, index: usize, entry: &Entry) -> &str {
+        if is_remote(entry.attributes) {
+            return EXCLUDED;
+        }
         match &self.result {
             Some(result) => result.marks.get(&index).map_or("", String::as_str),
             None if !entry.directory => "…",
@@ -168,21 +195,119 @@ fn sample(file: &mut File, size: u64, stop: &AtomicBool) -> io::Result<u64> {
     Ok(hash.finish())
 }
 
-fn read_candidate<T>(entry: &Entry, read: impl FnOnce(&mut File) -> Option<T>) -> Option<T> {
-    let matches = |meta: &fs::Metadata| {
-        meta.is_file() && meta.len() == entry.size && meta.modified().ok() == Some(entry.modified)
+fn is_remote(attributes: u32) -> bool {
+    attributes & REMOTE_CONTENT_ATTRIBUTES != 0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CandidateError {
+    Remote,
+    Unreadable,
+}
+
+impl From<io::Error> for CandidateError {
+    fn from(error: io::Error) -> Self {
+        if error.raw_os_error() == Some(ERROR_FILE_OFFLINE.0 as i32) {
+            Self::Remote
+        } else {
+            Self::Unreadable
+        }
+    }
+}
+
+fn find_data(path: &Path) -> Result<WIN32_FIND_DATAW, CandidateError> {
+    let wide: Vec<_> = shell::verbatim(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    // SAFETY: wide is NUL-terminated and data is writable for the duration of the call.
+    let search = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) }.map_err(|error| {
+        if error.code() == ERROR_FILE_OFFLINE.to_hresult() {
+            CandidateError::Remote
+        } else {
+            CandidateError::Unreadable
+        }
+    })?;
+    // SAFETY: FindFirstFileW succeeded and this is the only close of its search handle.
+    let _ = unsafe { FindClose(search) };
+    if is_remote(data.dwFileAttributes) {
+        return Err(CandidateError::Remote);
+    }
+    Ok(data)
+}
+
+fn candidate_data(path: &Path) -> Result<(u64, u64), CandidateError> {
+    let data = find_data(path)?;
+    let attributes = data.dwFileAttributes;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        || (attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            && data.dwReserved0 == IO_REPARSE_TAG_SYMLINK)
+    {
+        return Err(CandidateError::Unreadable);
+    }
+    let size = (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow);
+    let time = data.ftLastWriteTime;
+    let written = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Ok((size, written))
+}
+
+fn read_candidate<T>(
+    entry: &Entry,
+    read: impl FnOnce(&mut File) -> Result<T, CandidateError>,
+) -> Result<T, CandidateError> {
+    if is_remote(entry.attributes) {
+        return Err(CandidateError::Remote);
+    }
+    // Directory enumeration can report RECALL_ON_OPEN even when handle metadata cannot.
+    let before = candidate_data(&entry.path)?;
+    if before.0 != entry.size {
+        return Err(CandidateError::Unreadable);
+    }
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
+        .open(&*entry.path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            candidate_data(&entry.path)?;
+            return Err(error.into());
+        }
     };
-    let own = fs::symlink_metadata(&*entry.path).ok()?;
-    if !matches(&own) {
-        return None;
+    let check_handle = |file: &File| {
+        let meta = file.metadata()?;
+        // In handle metadata this bit can mean EA (extended attributes).
+        if is_remote(meta.file_attributes() & !FILE_ATTRIBUTE_RECALL_ON_OPEN.0) {
+            return Err(CandidateError::Remote);
+        }
+        if !meta.is_file()
+            || (meta.len(), meta.last_write_time()) != before
+            || meta.modified().ok() != Some(entry.modified)
+        {
+            return Err(CandidateError::Unreadable);
+        }
+        Ok(())
+    };
+    check_handle(&file)?;
+    let value = read(&mut file);
+    if candidate_data(&entry.path)? != before {
+        return Err(CandidateError::Unreadable);
     }
-    let mut file = File::open(&*entry.path).ok()?;
-    if !matches(&file.metadata().ok()?) {
-        return None;
+    check_handle(&file)?;
+    value
+}
+
+impl ResultRows {
+    fn record_error(&mut self, index: usize, error: CandidateError) {
+        match error {
+            CandidateError::Remote => {
+                self.marks.insert(index, EXCLUDED.into());
+            }
+            CandidateError::Unreadable => self.unreadable += 1,
+        }
     }
-    let value = read(&mut file)?;
-    (matches(&file.metadata().ok()?) && matches(&fs::symlink_metadata(&*entry.path).ok()?))
-        .then_some(value)
 }
 
 fn find(
@@ -201,21 +326,33 @@ fn find(
         if stop.load(Ordering::Relaxed) {
             return None;
         }
-        if !rows[i].directory {
+        if !rows[i].directory && !is_remote(rows[i].attributes) {
             sizes.entry(rows[i].size).or_default().push(i);
         }
     }
     let mut groups = Vec::new();
-    for candidates in sizes.into_values().filter(|v| v.len() > 1) {
+    for candidates in sizes.into_values() {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let [i] = candidates.as_slice() {
+            // Even when the size has no matching peer, a newly remote row needs a mark.
+            if matches!(find_data(&rows[*i].path), Err(CandidateError::Remote)) {
+                result.record_error(*i, CandidateError::Remote);
+            }
+            continue;
+        }
         let mut samples = HashMap::<_, Vec<_>>::new();
         for i in candidates {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
             let entry = &rows[i];
-            match read_candidate(entry, |file| sample(file, entry.size, stop).ok()) {
-                Some(key) => samples.entry(key).or_default().push(i),
-                None => result.unreadable += 1,
+            match read_candidate(entry, |file| {
+                sample(file, entry.size, stop).map_err(Into::into)
+            }) {
+                Ok(key) => samples.entry(key).or_default().push(i),
+                Err(error) => result.record_error(i, error),
             }
         }
         for candidates in samples.into_values().filter(|v| v.len() > 1) {
@@ -226,10 +363,13 @@ fn find(
                         return None;
                     }
                     match read_candidate(&rows[i], |file| {
-                        props::hash_file(file, stop, |_| true).ok().flatten()
+                        props::hash_file(file, stop, |_| true)
+                            .ok()
+                            .flatten()
+                            .ok_or(CandidateError::Unreadable)
                     }) {
-                        Some(key) => hashes.entry(key).or_default().push(i),
-                        None => result.unreadable += 1,
+                        Ok(key) => hashes.entry(key).or_default().push(i),
+                        Err(error) => result.record_error(i, error),
                     }
                 }
                 groups.extend(hashes.into_values().filter(|v| v.len() > 1));
@@ -251,3 +391,99 @@ fn find(
 }
 
 pub(super) type Workers = [Option<JoinHandle<()>>; 4];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listing::{Raw, entry};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_UNPINNED, SetFileAttributesW,
+    };
+
+    #[test]
+    fn both_modes_skip_remote_files_and_keep_available_sync_files() {
+        let _ole = shell::Apartment::new().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("enyfile-duplicates-cloud-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "local.txt",
+            "pinned.bin",
+            "unpinned.bin",
+            "offline.txt",
+            "recall-open.txt",
+            "recall-read.txt",
+            "became-offline.txt",
+            "offline-single.txt",
+            "missing.txt",
+        ];
+        let mut rows: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let path = dir.join(name);
+                let bytes: &[u8] = if i == 7 { b"unique size" } else { b"same" };
+                fs::write(&path, bytes).unwrap();
+                let metadata = fs::metadata(path).unwrap();
+                entry(
+                    &dir,
+                    Raw {
+                        name: (*name).into(),
+                        size: metadata.len(),
+                        modified: metadata.modified().unwrap(),
+                        attributes: metadata.file_attributes(),
+                        directory: false,
+                    },
+                )
+            })
+            .collect();
+        // These listing flags simulate provider states while keeping the files locally readable.
+        rows[1].attributes |= FILE_ATTRIBUTE_PINNED.0 | FILE_ATTRIBUTE_REPARSE_POINT.0;
+        rows[2].attributes |= FILE_ATTRIBUTE_UNPINNED.0 | FILE_ATTRIBUTE_REPARSE_POINT.0;
+        rows[3].attributes |= FILE_ATTRIBUTE_OFFLINE.0;
+        rows[4].attributes |= FILE_ATTRIBUTE_RECALL_ON_OPEN.0;
+        rows[5].attributes |= FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+        for row in &rows[6..=7] {
+            let wide: Vec<_> = row.path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: wide is a NUL-terminated path to this test's own file.
+            unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+        }
+        fs::remove_file(&*rows[8].path).unwrap();
+        for row in &rows[3..=7] {
+            assert_eq!(
+                read_candidate::<()>(row, |_| panic!("remote file reached content read")),
+                Err(CandidateError::Remote)
+            );
+        }
+        let stop = AtomicBool::new(false);
+        for exact in [false, true] {
+            let result = find(&rows, None, exact, &stop).unwrap();
+            assert_eq!(result.groups, 1);
+            assert_eq!(
+                result.unreadable, 1,
+                "only the missing candidate is unreadable"
+            );
+            let scan = Scan {
+                snapshot: Weak::new(),
+                aligned: None,
+                stop: Arc::new(AtomicBool::new(false)),
+                exact,
+                result: Some(result),
+            };
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    scan.mark(i, row),
+                    match i {
+                        0..=2 => "1",
+                        3..=7 => EXCLUDED,
+                        _ => "",
+                    },
+                    "{}",
+                    row.name
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

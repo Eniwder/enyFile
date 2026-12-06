@@ -14,6 +14,10 @@ use windows::{
     core::PCWSTR,
 };
 
+pub const REMOTE_CONTENT_ATTRIBUTES: u32 = FILE_ATTRIBUTE_OFFLINE.0
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: Arc<PathBuf>,

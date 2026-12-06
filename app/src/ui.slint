@@ -732,12 +732,13 @@ component Pane inherits Rectangle {
                     }
                 }
                 if root.info.duplicates != "" : Rectangle {
-                    property <bool> numbered: row.duplicate-mark != "" && row.duplicate-mark != "…";
+                    property <bool> excluded: row.directory || row.duplicate-mark == "—";
+                    property <bool> numbered: !self.excluded && row.duplicate-mark != "" && row.duplicate-mark != "…";
                     width: max(22px, duplicate-label.preferred-width + 4px);
                     background: self.numbered ? Theme.diff-change-bg : transparent;
                     duplicate-label := Text {
-                        text: row.directory ? "—" : row.duplicate-mark;
-                        color: parent.numbered ? Theme.text : row.directory && !item.lit && !row.selected ? Theme.dim : item.fg;
+                        text: parent.excluded ? "—" : row.duplicate-mark;
+                        color: parent.numbered ? Theme.text : parent.excluded && !item.lit && !row.selected ? Theme.dim : item.fg;
                         font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
                     }
                 }
