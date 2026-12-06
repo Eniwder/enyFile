@@ -358,7 +358,7 @@ fn open_hash_file(path: &Path) -> Result<std::fs::File, String> {
         .map_err(|e| e.to_string())
 }
 
-fn hash_file(
+pub(super) fn hash_file(
     file: &mut std::fs::File,
     cancel: &AtomicBool,
     mut progress: impl FnMut(u64) -> bool,

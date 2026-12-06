@@ -106,6 +106,7 @@ impl Controller {
             ui.set_settings_pane_drag_drop(self.config.pane_drag_drop);
             ui.set_settings_drives_in_toolbar(self.config.drives_in_toolbar);
             ui.set_settings_search_links(self.config.search_links);
+            ui.set_settings_duplicates_exact(i32::from(self.config.duplicates_exact));
             ui.set_settings_agent_cli(if self.config.agent_enabled { 0 } else { 1 });
             ui.set_settings_agent_path(
                 self.config
@@ -360,6 +361,7 @@ impl Controller {
                     }
                 }
                 self.config.opacity = ui.get_settings_opacity() as f32 / 100.0;
+                self.config.duplicates_exact = ui.get_settings_duplicates_exact() == 1;
                 let follow = ui.get_settings_search_links();
                 if follow != self.config.search_links {
                     self.config.search_links = follow;

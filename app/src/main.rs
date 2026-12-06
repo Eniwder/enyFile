@@ -9,6 +9,7 @@ mod config;
 mod ctxmenu;
 mod demo;
 mod dnd;
+mod duplicates;
 mod finder;
 mod icons;
 mod listing;
@@ -39,7 +40,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
 use windows::Win32::Foundation::HWND;
@@ -102,6 +103,7 @@ enum Reply {
     /// Per-file icons (exe, lnk, ...) of the listing in this pane are ready.
     Icons(usize, u64),
     Drives(Arc<Vec<Drive>>),
+    Duplicates(usize, Arc<AtomicBool>, duplicates::ResultRows),
     Menu(ctxmenu::Response),
     /// Rename or creation done: (pane, folder, originating search root, result path).
     Made(
@@ -553,6 +555,7 @@ struct Controller {
     naming: Option<Naming>,
     compare: Option<Comparing>,
     compare_workers: compare_view::FolderWorkers,
+    duplicate_workers: duplicates::Workers,
     /// The pane active before the current one: what Ctrl+Shift+D compares with.
     previous: usize,
     /// `--demo`: drives and volume names (this machine's) are not shown.
@@ -1022,6 +1025,13 @@ impl Controller {
                 .map_or(String::new(), |f| f.text.clone())
                 .into(),
             compare: self.compare_summary(p).into(),
+            duplicates: self.panes[p]
+                .model
+                .duplicates
+                .borrow()
+                .as_ref()
+                .map_or_else(String::new, duplicates::Scan::summary)
+                .into(),
             incomplete: data.incomplete,
             page: {
                 let (page, pages) = self.panes[p].model.pages();
@@ -1042,6 +1052,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             // Update the rows of the page in place; a reset would destroy mouse/double-click state.
             let model = &self.panes[p].model;
+            model.discard_stale_duplicates();
             // The cursor moved (or the listing changed): the full-name tip goes at once.
             let cursor = (
                 Arc::as_ptr(&model.data.borrow()) as usize,
@@ -1071,6 +1082,12 @@ impl Controller {
         }
     }
     fn navigate(&mut self, p: usize, path: PathBuf, mode: Mode) {
+        if matches!(
+            mode,
+            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_) | Mode::Refresh
+        ) {
+            self.clear_duplicates(p);
+        }
         if self.compare_side(p).is_some() && !matches!(mode, Mode::CompareRefresh) {
             self.cancel_compare_refresh();
         }
@@ -1358,6 +1375,7 @@ impl Controller {
     }
     fn handle(&mut self, reply: Reply) {
         match reply {
+            Reply::Duplicates(p, stop, result) => self.duplicates_done(p, stop, result),
             Reply::ClipboardFiles(sequence, files) => {
                 if sequence == shell::clipboard_sequence() {
                     self.clipboard_sequence = Some(sequence);
@@ -2527,6 +2545,12 @@ impl Controller {
                 return true;
             }
         }
+        if ctrl && !shift && !alt && letter == "d" {
+            if !event.repeat {
+                self.toggle_duplicates(p);
+            }
+            return true;
+        }
         // Ctrl+Shift+D: compare with the pane active before, only differences, off.
         if ctrl && shift && !alt && letter == "d" {
             self.toggle_compare();
@@ -2661,6 +2685,9 @@ impl Controller {
             return true;
         }
         if is(Key::Escape) {
+            if self.clear_duplicates(p) {
+                return true;
+            }
             if self.compare_side(p).is_some() {
                 self.end_compare(None);
                 return true;
@@ -3290,6 +3317,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model: Rc::new(RowsModel {
             clipboard: Default::default(),
             compare: RefCell::new(None),
+            duplicates: RefCell::new(None),
             data: RefCell::new(Arc::new(Snapshot::default())),
             selection: RefCell::new(Selection::default()),
             special: Default::default(),
@@ -3366,6 +3394,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         drive_cursors: HashMap::new(),
         compare: None,
         compare_workers: compare_view::FolderWorkers::default(),
+        duplicate_workers: Default::default(),
         previous: 0,
         demo: demo.is_some(),
         props: None,

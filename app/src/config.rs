@@ -82,6 +82,7 @@ pub struct Config {
     /// Recursive search enters junctions and symbolic links to folders (off: cycles and
     /// unexpectedly huge trees such as a link to a drive root are left alone). 設定 > その他.
     pub search_links: bool,
+    pub duplicates_exact: bool,
     /// Allow drags between this window's panes; external drops are always enabled.
     pub pane_drag_drop: bool,
     /// Same-pane folder drops may move only; never copy in place.
@@ -514,6 +515,7 @@ impl Config {
             font_family,
             font_size,
             search_links,
+            duplicates_exact: raw["duplicates_exact"].as_bool().unwrap_or(false),
             pane_drag_drop,
             intra_pane_move,
             drives_in_toolbar,
@@ -599,6 +601,7 @@ impl Config {
         settings["drives_in_toolbar"] = json!(self.drives_in_toolbar);
         settings["pane_drag_drop"] = json!(self.pane_drag_drop);
         settings["search_links"] = json!(self.search_links);
+        settings["duplicates_exact"] = json!(self.duplicates_exact);
         settings["drive_dirs"] = Value::Object(
             self.drive_dirs
                 .iter()

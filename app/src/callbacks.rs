@@ -241,6 +241,7 @@ pub(super) fn register_file_actions(ui: &App, controller: &Rc<RefCell<Controller
                 32 => c.open_find(p, 2),
                 34 => c.open_find(p, 3),
                 40 => c.toggle_compare(),
+                46 => c.toggle_duplicates(p),
                 41 => c.open_terminal(p),
                 42 => c.properties(p),
                 43 => c.open_explorer(p),

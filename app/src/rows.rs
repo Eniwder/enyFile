@@ -92,6 +92,7 @@ pub struct RowsModel {
     pub clipboard: RefCell<Arc<crate::clipmark::Files>>,
     /// Ctrl+Shift+D: the rows shared with the other pane, and this pane's side (0 old, 1 new).
     pub compare: RefCell<Option<(Rc<compare::Aligned>, usize)>>,
+    pub duplicates: RefCell<Option<crate::duplicates::Scan>>,
     pub data: RefCell<Arc<Snapshot>>,
     pub selection: RefCell<Selection>,
     pub drives: RefCell<Arc<Vec<Drive>>>,
@@ -106,6 +107,18 @@ pub struct RowsModel {
     pub file_images: RefCell<HashMap<icons::Key, slint::Image>>,
 }
 impl RowsModel {
+    pub(super) fn discard_stale_duplicates(&self) {
+        let mut active = self.duplicates.borrow_mut();
+        if active.as_ref().is_some_and(|scan| {
+            !scan.matches(
+                &self.data.borrow(),
+                self.compare.borrow().as_ref().map(|(a, _)| a),
+            )
+        }) {
+            active.take();
+        }
+    }
+
     pub fn slot(&self, row: usize) -> Option<Slot> {
         if let Some((aligned, side)) = &*self.compare.borrow() {
             return aligned
@@ -384,6 +397,13 @@ impl RowsModel {
             selected: selection.contains(&entry.path),
             current: self.special.get().is_none() && selection.current == Some(index),
             compare: diff.is_some(),
+            duplicate_mark: self
+                .duplicates
+                .borrow()
+                .as_ref()
+                .filter(|scan| scan.matches(&data, self.compare.borrow().as_ref().map(|(a, _)| a)))
+                .map_or("", |scan| scan.mark(index, entry))
+                .into(),
             diff: diff.map_or(0, |d| d.kind),
             diff_pending: diff.is_some_and(|d| d.pending),
             diff_unreadable: diff.is_some_and(|d| d.unreadable),
@@ -405,6 +425,7 @@ mod tests {
         let model = RowsModel {
             clipboard: Default::default(),
             compare: Default::default(),
+            duplicates: Default::default(),
             data: Default::default(),
             selection: Default::default(),
             drives: Default::default(),

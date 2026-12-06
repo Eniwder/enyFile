@@ -50,13 +50,13 @@ export global Theme {
 export struct DropHit { pane: int, row: int, in-name: bool }
 export struct DriveButton { letter: string, icon: image, used: float, name: string, capacity: string }
 struct ToolbarPlace { label: string, glyph: string, tint: color, size: length, nudge: length }
-export struct Row { transfer: int, compare: bool, gap: bool, diff: int, diff-pending: bool, diff-unreadable: bool, size-diff: bool, time-diff: bool, attr-diff: bool, location: string, name: string, ext: string, spoof: bool, size: string, date: string, time: string, attr: string, kind: string, directory: bool, parent: bool, selected: bool, current: bool, hidden: bool, drive: bool, used: float, icon: image, readonly: bool, tinted: bool, tint: color }
+export struct Row { transfer: int, compare: bool, duplicate-mark: string, gap: bool, diff: int, diff-pending: bool, diff-unreadable: bool, size-diff: bool, time-diff: bool, attr-diff: bool, location: string, name: string, ext: string, spoof: bool, size: string, date: string, time: string, attr: string, kind: string, directory: bool, parent: bool, selected: bool, current: bool, hidden: bool, drive: bool, used: float, icon: image, readonly: bool, tinted: bool, tint: color }
 // Menu bar item: `checkable` shows a check column; a separator ignores the rest.
 export struct MenuItem { text: string, command: int, checkable: bool, checked: bool, separator: bool }
 export struct Columns { size: bool, date: bool, time: bool, attr: bool, kind: bool }
 export struct ColorRow { label: string, color: color, r: int, g: int, b: int }
 export struct ExtRow { exts: string, color: color, r: int, g: int, b: int }
-export struct PaneInfo { folders: string, files: string, total: string, volume: string, free: string, selected: string, page: string, filter: string, search: string, compare: string, incomplete: bool, widest-name: string, widest-kind: string }
+export struct PaneInfo { folders: string, files: string, total: string, volume: string, free: string, selected: string, page: string, filter: string, search: string, compare: string, duplicates: string, incomplete: bool, widest-name: string, widest-kind: string }
 export struct BookmarkRow { name: string, path: string }
 export struct PlaceRow { label: string, value: string, fallback: string }
 // Agent panel log. kind: 0 request, 1 step, 2 reply, 3 error, 4 note.
@@ -585,6 +585,7 @@ component Pane inherits Rectangle {
     name-probe := Text { visible: false; text: root.info.widest-name; }
     kind-probe := Text { visible: false; text: root.info.widest-kind; }
     property <length> fixed-columns: 8px + 10px + 16px + 7px + 40px + 7px
+        + (root.info.duplicates != "" ? 29px : 0px)
         + (root.columns.size ? 67px : 0) + (root.columns.date ? 93px : 0)
         + (root.columns.time ? 49px : 0) + (root.columns.attr ? 39px : 0) + 7px;
     property <length> name-spare: max(0px, root.width - 2px - root.fixed-columns - 130px - name-probe.preferred-width - 12px);
@@ -665,6 +666,8 @@ component Pane inherits Rectangle {
         if root.info.filter != "" : Text { text: root.info.filter; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
         if root.info.compare != "" : Text { text: "   比較 "; color: Theme.text; vertical-alignment: center; }
         if root.info.compare != "" : Text { text: root.info.compare; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
+        if root.info.duplicates != "" : Text { text: "   重複 "; color: Theme.text; vertical-alignment: center; }
+        if root.info.duplicates != "" : Text { text: root.info.duplicates; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
         if root.info.search != "" : Text { text: "   検索 "; color: Theme.text; vertical-alignment: center; }
         if root.info.search != "" : Text { text: root.info.search; color: Theme.key; font-weight: 700; vertical-alignment: center; overflow: elide; }
         if root.busy : Text { text: root.info.search != "" ? "   検索中…" : "   読み込み中…"; color: Theme.dim; vertical-alignment: center; }
@@ -727,6 +730,10 @@ component Pane inherits Rectangle {
                         color: row.diff == 3 && !row.diff-pending ? Theme.text : item.fg;
                         font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
                     }
+                }
+                if root.info.duplicates != "" : Text {
+                    min-width: 22px; text: row.duplicate-mark; color: item.fg;
+                    font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
                 }
                 Rectangle {
                     width: 16px;
@@ -1290,6 +1297,7 @@ component SettingsDialog inherits Rectangle {
     in-out property <int> window-opacity;
     in property <string> app-version;
     in-out property <bool> search-links;
+    in-out property <int> duplicates-exact;
     in-out property <bool> pane-drag-drop;
     in-out property <bool> intra-pane-move;
     in-out property <bool> drives-in-toolbar;
@@ -1511,6 +1519,11 @@ component SettingsDialog inherits Rectangle {
                                 CheckBox { text: "同じペインのフォルダへのドラッグ移動を有効にする"; checked <=> root.intra-pane-move; }
                                 CheckBox { text: "ペイン間のドラッグ＆ドロップを有効にする"; checked <=> root.pane-drag-drop; }
                                 Text { text: "外部アプリとのドラッグ＆ドロップは常に有効です。"; color: Theme.dim; wrap: word-wrap; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text { text: "重複検査 (Ctrl+D)"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    ComboBox { model: ["簡易（既定）", "精密（SHA-256）"]; current-index <=> root.duplicates-exact; }
+                                }
                                 Text { text: "フォルダ以下の検索 (Ctrl+Alt+Shift+F)"; font-weight: 700; color: Theme.text; }
                                 CheckBox { text: "ジャンクションとシンボリックリンクの先も検索する"; checked <=> root.search-links; }
                                 Text {
@@ -1791,6 +1804,7 @@ export component App inherits Window {
     // Shown in the font sample of the settings dialog.
     in property <string> app-version;
     in-out property <bool> settings-search-links;
+    in-out property <int> settings-duplicates-exact;
     in-out property <bool> settings-pane-drag-drop;
     in-out property <bool> settings-intra-pane-move;
     in-out property <bool> settings-drives-in-toolbar;
@@ -1973,12 +1987,14 @@ export component App inherits Window {
         { text: "4 ペイン (Ctrl+Shift+4)", command: 12, checkable: true, checked: root.pane-count == 4 },
     ];
     property <[MenuItem]> tool-items: root.agent-enabled ? [
+        { text: "ファイルの重複検査 (Ctrl+D)", command: 46 },
         { text: "ペインの比較 (Ctrl+Shift+D)", command: 40 },
         { text: "エージェントに依頼 (Ctrl+I)", command: 51 },
         { text: "ここでターミナルを開く (Ctrl+@)", command: 41 },
         { text: "ここでエクスプローラーを開く", command: 43 },
         { text: "ごみ箱を開く", command: 45 },
     ] : [
+        { text: "ファイルの重複検査 (Ctrl+D)", command: 46 },
         { text: "ペインの比較 (Ctrl+Shift+D)", command: 40 },
         { text: "ここでターミナルを開く (Ctrl+@)", command: 41 },
         { text: "ここでエクスプローラーを開く", command: 43 },
@@ -2563,6 +2579,7 @@ export component App inherits Window {
         font-size: root.settings-font-size;
         window-opacity <=> root.settings-opacity;
         search-links <=> root.settings-search-links;
+        duplicates-exact <=> root.settings-duplicates-exact;
         pane-drag-drop <=> root.settings-pane-drag-drop;
         intra-pane-move <=> root.settings-intra-pane-move;
         drives-in-toolbar <=> root.settings-drives-in-toolbar;

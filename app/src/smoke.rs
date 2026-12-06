@@ -3089,6 +3089,56 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     s.pass("deletion with cancellation preserves staged comparison and realigns the updated panes");
                 }
                 219 => {
+                    let dir = root.join("duplicates");
+                    std::fs::create_dir_all(dir.join("nested")).map_err(|e| e.to_string())?;
+                    let mut bytes = vec![0; 64 * 1024];
+                    for name in ["one.txt", "two.bin", "nested/three.txt"] {
+                        std::fs::write(dir.join(name), &bytes).map_err(|e| e.to_string())?;
+                    }
+                    bytes[8192] = 1;
+                    std::fs::write(dir.join("sample-only.txt"), &bytes).map_err(|e| e.to_string())?;
+                    let mut c = c.borrow_mut();
+                    c.end_compare(None);
+                    expect(!c.config.duplicates_exact, "sampling is the default")?;
+                    c.navigate(0, dir, Mode::New(None));
+                }
+                220 => {
+                    if !idle(&c) { return Ok(false); }
+                    ctrl_key(&ui, 0, "d");
+                    expect(ui.get_p0_info().duplicates.contains("検査中"), "Ctrl+D shows progress")?;
+                    fkey(&ui, 0, slint::platform::Key::Escape);
+                    expect(ui.get_p0_info().duplicates.is_empty(), "Esc cancels the scan")?;
+                }
+                221 => {
+                    if c.borrow().duplicate_workers[0].as_ref().is_some_and(|worker| !worker.is_finished()) {
+                        return Ok(false);
+                    }
+                    ctrl_key(&ui, 0, "d");
+                }
+                222 | 224 => {
+                    let exact = s.step == 224;
+                    let expected = if exact { "精密 1組" } else { "簡易 1組" };
+                    let summary = ui.get_p0_info().duplicates;
+                    if summary.contains("検査中") { return Ok(false); }
+                    expect(summary == expected && ui.get_p1_info().duplicates.is_empty(), "duplicates are reported only in the active pane")?;
+                    let c = c.borrow();
+                    let model = &c.panes[0].model;
+                    for i in 0..model.data.borrow().rows.len() {
+                        let row = model.row_at(model.entry_row(i)).unwrap();
+                        let marked = !row.directory && (!exact || row.name != "sample-only");
+                        expect(row.duplicate_mark == if marked { "1" } else { "" }, "row mark matches the selected inspection mode")?;
+                    }
+                    expect(model.data.borrow().rows.len() == 4, "the nested file is outside the listing")?;
+                    drop(c);
+                    ctrl_key(&ui, 0, "d");
+                    expect(ui.get_p0_info().duplicates.is_empty(), "Ctrl+D clears results")?;
+                }
+                223 => {
+                    c.borrow_mut().config.duplicates_exact = true;
+                    ctrl_key(&ui, 0, "d");
+                }
+                225 => {
+                    s.pass("Ctrl+D scans only the active listing, marks sample and SHA-256 matches, and cancels with Esc");
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());
