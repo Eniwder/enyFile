@@ -66,7 +66,9 @@ Pull Request について:
 
 enyFile は、長く愛用してきたファイラー **NexusFile** をリスペクトして作っています。画面構成や操作感は NexusFile を強く参考にしています。
 
-enyFile についての質問や不具合報告はこのリポジトリの [Issues](https://github.com/Eniwder/enyFile/issues) または [@Eniel120](https://x.com/Eniel120) へお願いします。
+## 質問・不具合報告
+
+質問や不具合報告は [GitHub Issues](https://github.com/Eniwder/enyFile/issues) または [@Eniel120](https://x.com/Eniel120) へお願いします。不具合は一度だけ起きた場合でも報告できます。報告項目とログの共有方法は [マニュアル](docs/MANUAL.md#不具合報告) を参照してください。
 
 ## ライセンス
 
