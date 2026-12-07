@@ -364,10 +364,10 @@ component MemoryDialog inherits Rectangle {
         key-pressed(e) => {
             if root.restoring { return accept; }
             if e.text == Key.Escape { root.answer(2); return accept; }
-            if e.modifiers.control || e.modifiers.alt { return reject; }
+            if e.modifiers.control || e.modifiers.alt { return accept; }
             if e.text.to-lowercase() == "a" { root.answer(0); return accept; }
             if e.text.to-lowercase() == "r" { root.answer(1); return accept; }
-            return reject;
+            return accept;
         }
     }
     Rectangle {
@@ -461,6 +461,7 @@ component AskDialog inherits Rectangle {
     keys := FocusScope {
         key-pressed(e) => {
             if e.text == Key.Escape { root.choose(6); return accept; }
+            if e.modifiers.control || e.modifiers.alt || e.modifiers.meta { return accept; }
             if e.text.to-lowercase() == "o" { root.choose(0); return accept; }
             if e.text.to-lowercase() == "n" { root.choose(1); return accept; }
             if e.text.to-lowercase() == "s" { root.choose(2); return accept; }
@@ -469,7 +470,7 @@ component AskDialog inherits Rectangle {
             if e.text.to-lowercase() == "e" { root.choose(5); return accept; }
             if e.text.to-lowercase() == "c" { root.choose(6); return accept; }
             if e.text.to-lowercase() == "a" && !root.planned { root.all = !root.all; return accept; }
-            return reject;
+            return accept;
         }
     }
     DialogFrame {
@@ -537,6 +538,7 @@ component AskDialog inherits Rectangle {
 }
 
 component Pane inherits Rectangle {
+    in property <bool> keyboard-enabled: true;
     in property <[Row]> rows;
     in-out property <string> path;
     in property <[string]> crumbs;
@@ -641,6 +643,7 @@ component Pane inherits Rectangle {
         address := LineEdit {
             x: 2px; y: 0px; width: parent.width - 36px; height: parent.height;
             visible: root.editing;
+            enabled: root.keyboard-enabled;
             text <=> root.path;
             accepted => { let path = self.text; root.editing = false; root.navigate(path); keys.focus(); }
             key-pressed(e) => {
@@ -680,6 +683,7 @@ component Pane inherits Rectangle {
     }
     keys := FocusScope {
         x: 0; y: 0; width: 0; height: 0; focus-on-click: false;
+        enabled: root.keyboard-enabled;
         key-pressed(e) => { return root.key-event(e) ? accept : reject; }
         key-released(e) => { if e.text == Key.Alt { root.alt-released(); } return reject; }
     }
@@ -846,6 +850,7 @@ component Pane inherits Rectangle {
 // Ctrl+I: plain-language requests to the agent CLI, under the panes. The log keeps the
 // requests, the steps the agent took and its replies; the header says what runs now.
 component AgentPanel inherits Rectangle {
+    in property <bool> keyboard-enabled: true;
     in property <[AgentLine]> lines;
     in property <bool> running;
     in property <bool> restoring-memory;
@@ -932,6 +937,7 @@ component AgentPanel inherits Rectangle {
             }
             FocusScope {
                 x: 6px; width: parent.width - 12px; height: parent.height; focus-on-click: false;
+                enabled: root.keyboard-enabled;
                 // ↑ / ↓ before the text field sees them: earlier requests, cursor at the end.
                 capture-key-pressed(e) => {
                     if e.modifiers.control || e.modifiers.alt || e.modifiers.shift { return reject; }
@@ -954,6 +960,7 @@ component AgentPanel inherits Rectangle {
                     width: parent.width; height: parent.height;
                     vertical-alignment: center; single-line: true;
                     color: Theme.text; selection-background-color: Theme.selected-bg; selection-foreground-color: Theme.selected-text;
+                    enabled: root.keyboard-enabled;
                     accepted => { if !root.restoring-memory && root.send(self.text) { self.text = ""; root.following = true; } }
                 }
             }
@@ -1103,6 +1110,16 @@ component ColorEditor inherits Rectangle {
         hex-input.text = root.selected.hex;
         root.valid = true;
     }
+    public function focus-editor() { hex-input.focus(); }
+    function handle-key(e: KeyEvent) -> EventResult {
+        if e.text == Key.Escape { root.done(false); return accept; }
+        if e.text == Key.Tab || e.text == Key.Backtab {
+            if root.with-extensions && hex-input.has-focus { extension-input.focus(); }
+            else { hex-input.focus(); }
+            return accept;
+        }
+        return reject;
+    }
     function select(hue: float, saturation: float, brightness: float) {
         root.selected = root.make-color(hue, saturation, brightness);
         hex-input.text = root.selected.hex;
@@ -1115,10 +1132,14 @@ component ColorEditor inherits Rectangle {
         width: min(parent.width - 40px, 420px); height: min(parent.height - 40px, self.content-height);
         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
         Text { text: root.title; font-weight: 700; color: Theme.text; }
-        if root.with-extensions : HorizontalLayout {
+        HorizontalLayout {
+            visible: root.with-extensions;
             spacing: 8px;
             Text { text: "拡張子"; min-width: 50px; horizontal-stretch: 0; color: Theme.text; vertical-alignment: center; }
-            LineEdit { text <=> root.extensions; placeholder-text: "ZIP;RAR;7Z"; }
+            extension-input := LineEdit {
+                text <=> root.extensions; placeholder-text: "ZIP;RAR;7Z";
+                key-pressed(e) => { return root.handle-key(e); }
+            }
         }
         palette := Rectangle {
             height: 112px;
@@ -1167,6 +1188,7 @@ component ColorEditor inherits Rectangle {
             Text { text: "HEX"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 0; }
             hex-input := LineEdit {
                 placeholder-text: "#RRGGBB";
+                key-pressed(e) => { return root.handle-key(e); }
                 edited(text) => {
                     let color = root.read-color(text);
                     root.valid = color.hex != "";
@@ -1360,6 +1382,7 @@ component SettingsDialog inherits Rectangle {
         editor.open(r, g, b);
         editor.extensions = exts;
         root.editing = true;
+        editor.focus-editor();
     }
     function save() { root.font-set(root.font-family, root.font-size); root.done(true); }
     background: #00000066;
@@ -1844,7 +1867,7 @@ export component App inherits Window {
     in property <string> agent-badge;
     out property <bool> agent-following: agent-panel.following;
     out property <length> agent-hidden: agent-panel.hidden;
-    public function focus-agent() { agent-panel.focus-input(); }
+    public function focus-agent() { if !root.dialog-open { agent-panel.focus-input(); } }
     pure callback read-color(string) -> PickerColor;
     pure callback make-color(float, float, float) -> PickerColor;
     callback color-base(int, color);
@@ -1902,12 +1925,15 @@ export component App inherits Window {
     callback ask-answer(int, string, bool);
     callback ask-validate(string) -> string;
     public function focus-ask() { asker.open(); }
+    // Keep both asynchronous focus requests and Tab traversal out of the background.
+    property <bool> dialog-open: root.settings-open || root.name-open || root.props-open
+        || root.bookmark-editing || root.memory-open || root.ask-open;
     public function focus-pane(pane: int) {
-        if root.props-open { return; }
+        if root.dialog-open { return; }
         if pane == 0 { p0.focus-list(); } else if pane == 1 { p1.focus-list(); } else if pane == 2 { p2.focus-list(); } else { p3.focus-list(); }
     }
     public function hide-tip(pane: int) { if pane == 0 { p0.hide-tip(); } else if pane == 1 { p1.hide-tip(); } else if pane == 2 { p2.hide-tip(); } else { p3.hide-tip(); } }
-    public function focus-address(pane: int) { if pane == 0 { p0.focus-path(); } else if pane == 1 { p1.focus-path(); } else if pane == 2 { p2.focus-path(); } else { p3.focus-path(); } }
+    public function focus-address(pane: int) { if root.dialog-open { return; } if pane == 0 { p0.focus-path(); } else if pane == 1 { p1.focus-path(); } else if pane == 2 { p2.focus-path(); } else { p3.focus-path(); } }
     // Find bar over the history line: 0 closed, 1 search (Ctrl+F), 2 filter (Ctrl+Shift+F),
     // 3 search below the folder (Ctrl+Alt+Shift+F).
     in property <int> find-mode;
@@ -1916,7 +1942,7 @@ export component App inherits Window {
     callback find-edited(string);
     callback find-done(bool, string);
     callback find-next(bool);
-    public function focus-find() { find-keys.empty-backspaces = 0; find-edit.text = root.find-text; find-edit.focus(); find-edit.select-all(); }
+    public function focus-find() { if root.dialog-open { return; } find-keys.empty-backspaces = 0; find-edit.text = root.find-text; find-edit.focus(); find-edit.select-all(); }
     // Menu bar menu shown: -1 none, 0 ファイル, 1 編集, 2 表示, 3 ツール.
     out property <int> open-menu: -1;
     // A shown menu makes the window a little more opaque (Rust sets the window opacity).
@@ -2134,6 +2160,7 @@ export component App inherits Window {
     property <length> q-h0: (root.area-h - 4px) * root.quad-y;
     property <length> q-h1: root.area-h - 4px - root.q-h0;
     p0 := Pane {
+        keyboard-enabled: !root.dialog-open;
         drop-active: root.drop-pane == 0; drop-row: root.drop-row;
         x: root.area-x; y: root.area-y;
         width: root.pane-count == 2 ? (root.area-w - 4px) * root.split : root.side-by-side ? root.c-w0 : root.stacked ? root.area-w : root.q-w0;
@@ -2147,6 +2174,7 @@ export component App inherits Window {
         page-resized(n) => { root.page-resized(0, n); } copy-path => { root.copy-path(0); } page-step(f, c) => { root.page-step(0, f, c); }
     }
     p1 := Pane {
+        keyboard-enabled: !root.dialog-open;
         drop-active: root.drop-pane == 1; drop-row: root.drop-row;
         x: root.pane-count == 2 ? root.area-x + p0.width + 4px : root.side-by-side ? root.area-x + root.c-w0 + 4px : root.stacked ? root.area-x : root.area-x + root.q-w0 + 4px;
         y: root.stacked ? root.area-y + root.r-h0 + 4px : root.area-y;
@@ -2161,6 +2189,7 @@ export component App inherits Window {
         page-resized(n) => { root.page-resized(1, n); } copy-path => { root.copy-path(1); } page-step(f, c) => { root.page-step(1, f, c); }
     }
     p2 := Pane {
+        keyboard-enabled: !root.dialog-open;
         drop-active: root.drop-pane == 2; drop-row: root.drop-row;
         visible: root.pane-count >= 3;
         x: root.side-by-side ? root.area-x + root.c-w0 + 4px + root.c-w1 + 4px : root.area-x;
@@ -2176,6 +2205,7 @@ export component App inherits Window {
         page-resized(n) => { root.page-resized(2, n); } copy-path => { root.copy-path(2); } page-step(f, c) => { root.page-step(2, f, c); }
     }
     p3 := Pane {
+        keyboard-enabled: !root.dialog-open;
         drop-active: root.drop-pane == 3; drop-row: root.drop-row;
         visible: root.quad;
         x: root.area-x + root.q-w0 + 4px; y: root.area-y + root.q-h0 + 4px;
@@ -2249,6 +2279,7 @@ export component App inherits Window {
         reset => { root.quad-y = 0.5; root.layout-committed(); }
     }
     agent-panel := AgentPanel {
+        keyboard-enabled: !root.dialog-open;
         visible: root.agent-open;
         x: 2px; y: parent.height - 24px - root.agent-h; width: parent.width - 4px; height: root.agent-h;
         lines: root.agent-lines; running: root.agent-running; status: root.agent-status;
@@ -2360,6 +2391,7 @@ export component App inherits Window {
                     color: Theme.dim; vertical-alignment: center; overflow: elide;
                 }
                 find-keys := FocusScope {
+                    enabled: !root.dialog-open;
                     x: 6px; width: parent.width - 12px; height: parent.height; focus-on-click: false;
                     // Erasing the text does not end the bar; Backspace twice on an empty field
                     // does, as Esc would.
@@ -2380,6 +2412,7 @@ export component App inherits Window {
                         return reject;
                     }
                     find-edit := TextInput {
+                        enabled: !root.dialog-open;
                         width: parent.width; height: parent.height;
                         vertical-alignment: center; single-line: true;
                         color: Theme.text; selection-background-color: Theme.selected-bg; selection-foreground-color: Theme.selected-text;
@@ -2422,6 +2455,7 @@ export component App inherits Window {
     // Keyboard while the bar is active (lone Alt) or a menu is shown: Windows menu keys.
     // The letters are the bar's access keys; Alt+letter from a pane is handled in Rust.
     menu-keys := FocusScope {
+        enabled: !root.dialog-open;
         x: 0; y: 0; width: 0; height: 0; focus-on-click: false;
         key-pressed(e) => {
             if root.open-menu < 0 && root.bar-focus < 0 { return reject; }
@@ -2517,6 +2551,7 @@ export component App inherits Window {
         pointer-event(e) => { if e.kind == PointerEventKind.down { root.close-bookmarks(); root.focus-pane(root.active-pane); } }
     }
     bookmark-keys := FocusScope {
+        enabled: !root.dialog-open;
         x: 0; y: 0; width: 0; height: 0; focus-on-click: false;
         key-pressed(e) => {
             if e.text == Key.Escape { root.close-bookmarks(); root.focus-pane(root.active-pane); }

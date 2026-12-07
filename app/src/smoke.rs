@@ -749,6 +749,29 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     }
                     ui.invoke_open_settings();
                     expect(ui.get_settings_open(), "settings dialog opens")?;
+                    {
+                        use slint::platform::{Key, WindowEvent};
+                        let press = |key: Key| {
+                            let text: slint::SharedString = key.into();
+                            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+                        };
+                        let active = ui.get_active_pane();
+                        let cursor = c.borrow().cursor_row(active as usize);
+                        // A listing can ask to restore pane focus while settings are open.
+                        ui.invoke_focus_pane(active);
+                        press(Key::Escape);
+                        expect(!ui.get_settings_open(), "settings retain Escape after a pane focus request")?;
+                        ui.invoke_open_settings();
+                        for tab in [Key::Tab, Key::Backtab] {
+                            for _ in 0..12 {
+                                press(tab);
+                                press(Key::DownArrow);
+                            }
+                        }
+                        expect(ui.get_active_pane() == active && ui.get_settings_open(), "Tab stays in settings")?;
+                        expect(c.borrow().cursor_row(active as usize) == cursor, "settings keys leave the pane cursor in place")?;
+                    }
                     let row = ui.get_settings_places().row_data(0).unwrap();
                     expect(row.value.ends_with("Folder A") && row.label == "デスクトップ", "configured desktop shown")?;
                     expect(!ui.get_settings_places().row_data(1).unwrap().fallback.is_empty(), "default shown for unset place")?;
