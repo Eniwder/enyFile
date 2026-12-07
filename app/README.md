@@ -35,12 +35,20 @@ $env:Path = "$env:CARGO_HOME\bin;$env:Path"
 ```powershell
 cargo fmt --manifest-path app/Cargo.toml --all -- --check # 整形チェック（書き換えなし）
 cargo clippy --release --locked --manifest-path app/Cargo.toml --all-targets --all-features -- -D warnings
-cargo test --release --locked --manifest-path app/Cargo.toml   # 単体テスト
-.\app\Check.ps1                                       # ビルド＋単体テスト＋Explorer 連携スモーク（クリップボードを書き換え、テキストのみ復元）
-.\app\Check.ps1 -NoBuild                              # 再ビルドを省略
+cargo test --release --locked --manifest-path app/Cargo.toml
+.\app\Check.ps1             # 静的検査・ビルド・テスト・デスクトップスモーク
+.\app\Check.ps1 -SmokeOnly  # ビルド・デスクトップスモーク
 ```
 
-CI と `Check.ps1` は整形チェックと Clippy も実行し、Clippy の警告をエラーとして扱う。アプリの `Cargo.toml` では `clippy::undocumented_unsafe_blocks` を拒否レベルに設定している。依存解決にはコミット済みのロックファイルを使う。`-NoBuild` でも整形・Clippy・単体テストは実行する。
+| 検証 | 確認できる範囲 |
+| --- | --- |
+| 整形・Clippy・release ビルド | 整形の規約、全ターゲット・全機能の lint、配布設定でのコンパイルとリンク。Clippy の警告と未説明の `unsafe` はエラーにする。 |
+| Windows の `cargo test --release --locked` | ロジックに加え、一時フォルダを使う実ファイル操作とダイアログを出さない Windows Shell 呼び出し。確認後の宛先変更、バッチの事前キャンセル、スキップ時の移動元保持、置換の退避・復元、使用中のファイルを含む部分削除、ジャンクションによる同一場所・配下の判定を確認する。 |
+| `cargo deny` | ロックファイルで解決したクレートの既知の脆弱性、ライセンス、取得元を [deny.toml](deny.toml) に従って検査する。 |
+| デスクトップスモーク | 実 UI のキー操作、衝突画面、クリップボードと Shell 補助プロセスによる双方向のコピー・切り取り、OLE の D&D と描画、操作後の一覧更新。ログと終了コードで判定できるので、対話デスクトップのある Windows で実行する。 |
+| 実機での手動確認 | 実際の Explorer とマウス、Windows の転送・ごみ箱の画面、異なるドライブや実 ACL・ネットワークなどの環境依存の振る舞い。変更に関係するケースを [実環境での確認](#実環境での確認) から選ぶ。 |
+
+`Check.ps1` はクリップボードを書き換え、プレーンテキストだけを復元する。静的検査と単体テストを CI に任せる場合は `-SmokeOnly` を使う。既に対象ソースからビルドした exe と Shell 補助バイナリで試す場合は `-NoBuild` を併用できる。
 
 変更後にランチャーで確認する場合は、`app/target/release/enyfile.exe` から起動したプロセスだけを終了し、通常のターゲットディレクトリで release ビルドを行う。実行中の同じ exe があるとランチャーはビルドを省略する。
 
@@ -52,20 +60,20 @@ README のアニメーション（`docs/demo.webp`）は `.\app\Demo.ps1` で作
 
 ## リリース
 
-`app/Cargo.toml` の `version` を上げ、`Cargo.lock` も一緒にコミットしてから、そのコミットに同じ番号のタグを付けて push すると、GitHub Actions がビルドして Release を作成する。
+1. `app/Cargo.toml` の `version` を上げ、`cargo update -p enyfile --manifest-path app/Cargo.toml` で `app/Cargo.lock` のバージョンを合わせる。両方をコミットする。
+2. クリップボード・貼り付け・D&D・ファイル操作や UI の連携を変えた場合は、作業ツリーをクリーンにして配布対象のコミットで `.\app\Check.ps1 -SmokeOnly` を実行する。実際の Explorer や Windows の対話操作が関係する変更は、該当する手動ケースも同じビルドで確認する。
+3. `main` を push し、上記のコミットを明示してバージョンと同じタグを付けて push する。
 
 ```powershell
-# app/Cargo.toml の version を 0.1.1 に変更してから
-cargo update -p enyfile --manifest-path app/Cargo.toml   # Cargo.lock のバージョンを合わせる
-git commit -am "v0.1.1"
+$releaseCommit = git rev-parse HEAD  # 配布するコミットをチェックアウトした状態で
 git push origin main
-git tag v0.1.1      # バージョンを上げたコミットに付ける
-git push origin v0.1.1
+git tag v1.12.1 $releaseCommit
+git push origin refs/tags/v1.12.1
 ```
 
-[CI](../.github/workflows/ci.yml) は変更を検査する。タグを起点とする [Release](../.github/workflows/release.yml) がバージョンを照合し、検査・ビルド・パッケージ作成・公開を行う。
+[Release](../.github/workflows/release.yml) はタグのコミットで [CI](../.github/workflows/ci.yml) を呼び出す。Windows の整形・Clippy・ビルド・テストと依存関係検査がすべて成功すると、その実行で作成した ZIP と SHA-256 を公開ジョブが受け取る。公開ジョブはタグのコミットと ZIP のハッシュを照合し、ZIP と収録した exe の来歴を証明してから公開する。ブランチや PR の CI は早期フィードバック用で、リリースの判定はタグの実行で完結する。
 
-リリースの報告時点はタグの push 成功時。依頼に「CIは無視でいい」とある場合もタグを push し、Actions の完了待ちは省く。ローカルでの配布用ビルドや ZIP・SHA-256 の作成、手動公開は個別に依頼された場合に行う。
+タグの push は公開の開始。タグの Release ワークフローが成功し、GitHub Release に ZIP と SHA-256 が公開されたことを確認して完了とする。検証に失敗したときは、環境由来なら同じ実行を再試行し、修正が必要なら修正コミットと新しいバージョンのタグを使う。公開処理が失敗して同じタグの下書きが残った場合は、その下書きを削除してから同じ実行を再試行する。`v*` タグの更新・削除はリポジトリのルールで禁止されている。新しいリリースにはこの手順を含むコミットを使う。
 
 ## 実装の入口と設計判断
 

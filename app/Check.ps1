@@ -1,6 +1,6 @@
 ﻿# Unit tests + clipboard interop smoke. The smoke OVERWRITES the Windows clipboard;
 # plain text on it is saved and restored afterwards (other formats are not).
-param([switch]$NoBuild)
+param([switch]$NoBuild, [switch]$SmokeOnly)
 # cargo writes progress to stderr; failures are checked through exit codes.
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot
@@ -13,16 +13,20 @@ if (Test-Path (Join-Path $root '.tools\cargo\bin')) {
     $cargoArgs = @('--offline')
 }
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
-& cargo fmt --manifest-path $manifest --all -- --check
-if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed' }
-& cargo clippy --release --locked @cargoArgs --manifest-path $manifest --all-targets --all-features -- -D warnings
-if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
+if (-not $SmokeOnly) {
+    & cargo fmt --manifest-path $manifest --all -- --check
+    if ($LASTEXITCODE -ne 0) { throw 'Formatting check failed' }
+    & cargo clippy --release --locked @cargoArgs --manifest-path $manifest --all-targets --all-features -- -D warnings
+    if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
+}
 if (-not $NoBuild) {
     & cargo build --release --locked @cargoArgs --manifest-path $manifest
     if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 }
-& cargo test --release --locked @cargoArgs --manifest-path $manifest
-if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed' }
+if (-not $SmokeOnly) {
+    & cargo test --release --locked @cargoArgs --manifest-path $manifest
+    if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed' }
+}
 
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'data') -Directory -Filter 'smoke-*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 $data = Join-Path $root ('app\data\smoke-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss'))

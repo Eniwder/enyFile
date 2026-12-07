@@ -3087,22 +3087,29 @@ mod tests {
             &[r"A\a.txt", r"A~enyfile-old\taken.txt", r"B\b.txt"],
         );
         let (a, b) = (root.join("A"), root.join("B"));
+        let before = snapshot(&root);
         // A taken temporary name moves on to the next one.
         let aside = set_aside(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(aside[0].1, root.join("A~enyfile-old-2"));
-        assert_eq!(
-            names(&root),
-            ["A~enyfile-old", "A~enyfile-old-2", "B~enyfile-old"]
-        );
         // Once the new item holds the name, the old one stays aside: neither is lost.
         std::fs::create_dir(&b).unwrap();
-        assert_eq!(restore(&aside), [root.join("B~enyfile-old")]);
-        assert_eq!(names(&root), ["A", "A~enyfile-old", "B", "B~enyfile-old"]);
+        std::fs::write(b.join("b.txt"), b"new destination data").unwrap();
+        let kept = PathBuf::from("B~enyfile-old");
+        assert_eq!(restore(&aside), [root.join(&kept)]);
+        let mut expected = before;
+        expected.insert(kept.clone(), None);
+        let old_data = expected
+            .insert(
+                PathBuf::from(r"B\b.txt"),
+                Some(b"new destination data".to_vec()),
+            )
+            .unwrap();
+        expected.insert(kept.join("b.txt"), old_data);
+        assert_eq!(snapshot(&root), expected);
         // A failure partway puts the earlier ones back.
         let error = set_aside(&[a.clone(), root.join("missing")]).unwrap_err();
         assert!(error.contains("missing"), "{error}");
-        assert_eq!(names(&root), ["A", "A~enyfile-old", "B", "B~enyfile-old"]);
-        assert_eq!(names(&a), ["a.txt"]);
+        assert_eq!(snapshot(&root), expected);
         // A file held open inside for a moment (a scanner) is waited out; held for good, the
         // set-aside fails and nothing is renamed.
         let hold = || {
