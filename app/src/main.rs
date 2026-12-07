@@ -95,45 +95,48 @@ struct Naming {
     /// Lower-cased names already in the folder (the renamed item itself excluded).
     taken: HashSet<String>,
 }
-struct DeleteChanges {
-    changed: ChangedFolders,
+struct FileCompletion {
+    changes: ChangedFolders,
     search_root: Option<PathBuf>,
+    outcome: FileOutcome,
 }
+
+enum FileOutcome {
+    Paste(
+        usize,
+        PathBuf,
+        HashSet<OsString>,
+        Result<PasteOutcome, String>,
+    ),
+    Delete {
+        result: Result<bool, String>,
+        answered: bool,
+    },
+    Name(usize, PathBuf, Result<Arc<PathBuf>, String>),
+}
+
+enum FileSelection {
+    Preserve,
+    Paste(usize, PathBuf, Arc<HashSet<OsString>>),
+    Name(usize, PathBuf, Arc<PathBuf>),
+}
+
 enum Reply {
     /// Per-file icons (exe, lnk, ...) of the listing in this pane are ready.
     Icons(usize, u64),
     Drives(Arc<Vec<Drive>>),
     Duplicates(usize, Arc<AtomicBool>, duplicates::ResultRows),
     Menu(ctxmenu::Response),
-    /// Rename or creation done: (pane, folder, originating search root, result path).
-    Made(
-        usize,
-        PathBuf,
-        Option<PathBuf>,
-        Result<(Arc<PathBuf>, ChangedFolders), String>,
-    ),
+    FileDone(FileCompletion),
     Listing(usize, u64, Result<Arc<Snapshot>, String>),
     AutomaticSkipped(usize, u64, String),
     Changed(usize, PathBuf),
     ClipboardFiles(u32, Arc<clipmark::Files>),
     Resumed,
     RecoverRendering(&'static str),
-    Pasted(
-        usize,
-        PathBuf,
-        HashSet<OsString>,
-        ChangedFolders,
-        Result<PasteOutcome, String>,
-    ),
     Ask(usize, paste::Question, AnswerTx),
     /// A delete's confirmation was answered yes (or there was none).
     Deleting,
-    /// Whether `Deleting` came first.
-    Deleted {
-        changes: Option<DeleteChanges>,
-        result: Result<bool, String>,
-        answered: bool,
-    },
     Opened(Result<(), String>),
     /// A `shell:` name typed in pane `usize`: its folder, or None when Explorer showed it.
     ShellFolder(usize, u64, Result<Option<PathBuf>, String>),
@@ -1355,6 +1358,95 @@ impl Controller {
             }
         }
     }
+    fn file_done(&mut self, completion: FileCompletion) {
+        let FileCompletion {
+            changes,
+            search_root,
+            outcome,
+        } = completion;
+        self.operations -= 1;
+        let selection = match outcome {
+            FileOutcome::Paste(p, dir, targets, result) => {
+                match result {
+                    Ok(outcome) => {
+                        let verb = if outcome.moved { "移動" } else { "コピー" };
+                        let failed =
+                            outcome.missed || outcome.inside > 0 || !outcome.kept.is_empty();
+                        let message = if outcome.cancelled {
+                            "貼り付けを取り消しました".to_string()
+                        } else if outcome.aborted {
+                            format!("{verb}は途中で中止されました")
+                        } else if outcome.missed {
+                            format!("{verb}できなかった項目があります → {}", shown(&dir))
+                        } else if outcome.inside > 0 {
+                            format!(
+                                "フォルダをその中へは貼り付けられないため{}件をスキップしました → {}",
+                                outcome.inside,
+                                shown(&dir)
+                            )
+                        } else if outcome.skipped {
+                            format!("{verb}しました（一部スキップ） → {}", shown(&dir))
+                        } else {
+                            format!("{verb}しました → {}", shown(&dir))
+                        };
+                        self.show_message(shell::with_kept(message, &outcome.kept).into(), failed);
+                    }
+                    Err(e) => self.fail(format!("貼り付けできません: {e}")),
+                }
+                FileSelection::Paste(p, dir, Arc::new(targets))
+            }
+            FileOutcome::Delete { result, answered } => {
+                if !answered {
+                    self.confirming -= 1;
+                }
+                match result {
+                    Ok(false) => self.message("削除しました"),
+                    Ok(true) => self.message("削除は中止またはスキップを含みます"),
+                    Err(e) => self.fail(format!("削除できません: {e}")),
+                }
+                FileSelection::Preserve
+            }
+            FileOutcome::Name(p, dir, result) => match result {
+                Ok(path) => {
+                    self.message(format!("完了: {}", shown(&path)));
+                    if search_root.is_none() {
+                        FileSelection::Name(p, dir, path)
+                    } else {
+                        FileSelection::Preserve
+                    }
+                }
+                Err(e) => {
+                    self.fail(format!("できませんでした: {e}"));
+                    FileSelection::Preserve
+                }
+            },
+        };
+        self.invalidate_searches(&changes, search_root.as_deref());
+        self.refresh_changed_folders(&changes, |index, folder, pane| match &selection {
+            FileSelection::Paste(p, dir, targets) if *p == index && folder == dir => {
+                if targets.is_empty() {
+                    Mode::Refresh
+                } else {
+                    Mode::Pasted(targets.clone())
+                }
+            }
+            // An ordinary refresh can be replaced to keep the result selected.
+            FileSelection::Name(p, dir, path)
+                if *p == index
+                    && folder == dir
+                    && pane.model.data.borrow().dir == *dir
+                    && pane.pending.as_ref().is_none_or(|mode| {
+                        matches!(
+                            mode,
+                            Mode::Refresh | Mode::Automatic | Mode::Sort | Mode::Made(_)
+                        )
+                    }) =>
+            {
+                Mode::Made(path.clone())
+            }
+            _ => Mode::Automatic,
+        });
+    }
     fn resumed(&mut self) {
         self.render_rebuild.request("system resume");
         recovery::record(
@@ -1411,70 +1503,8 @@ impl Controller {
                 self.reload_or_mark_stale(p, dir, Mode::Automatic);
             }
             Reply::Ask(p, question, reply) => self.ask(p, question, reply),
-            Reply::Pasted(p, dir, targets, changes, result) => {
-                self.operations -= 1;
-                match result {
-                    Ok(outcome) => {
-                        let verb = if outcome.moved { "移動" } else { "コピー" };
-                        let failed =
-                            outcome.missed || outcome.inside > 0 || !outcome.kept.is_empty();
-                        let message = if outcome.cancelled {
-                            "貼り付けを取り消しました".to_string()
-                        } else if outcome.aborted {
-                            format!("{verb}は途中で中止されました")
-                        } else if outcome.missed {
-                            format!("{verb}できなかった項目があります → {}", shown(&dir))
-                        } else if outcome.inside > 0 {
-                            format!(
-                                "フォルダをその中へは貼り付けられないため{}件をスキップしました → {}",
-                                outcome.inside,
-                                shown(&dir)
-                            )
-                        } else if outcome.skipped {
-                            format!("{verb}しました（一部スキップ） → {}", shown(&dir))
-                        } else {
-                            format!("{verb}しました → {}", shown(&dir))
-                        };
-                        self.show_message(shell::with_kept(message, &outcome.kept).into(), failed);
-                    }
-                    Err(e) => self.fail(format!("貼り付けできません: {e}")),
-                }
-                self.invalidate_searches(changes.folders.iter().map(PathBuf::as_path), None);
-                let targets = Arc::new(targets);
-                self.refresh_changed_folders(&changes, |pane, folder, _| {
-                    if pane == p && folder == dir && !targets.is_empty() {
-                        Mode::Pasted(targets.clone())
-                    } else if pane == p && folder == dir {
-                        Mode::Refresh
-                    } else {
-                        Mode::Automatic
-                    }
-                });
-            }
+            Reply::FileDone(completion) => self.file_done(completion),
             Reply::Deleting => self.confirming -= 1,
-            Reply::Deleted {
-                changes,
-                result,
-                answered,
-            } => {
-                self.operations -= 1;
-                if !answered {
-                    self.confirming -= 1;
-                }
-                match result {
-                    Ok(false) => self.message("削除しました"),
-                    Ok(true) => self.message("削除は中止またはスキップを含みます"),
-                    Err(e) => self.fail(format!("削除できません: {e}")),
-                }
-                // Even a cancelled or failed Shell operation may have deleted some items.
-                if let Some(changes) = changes {
-                    self.invalidate_searches(
-                        changes.changed.folders.iter().map(PathBuf::as_path),
-                        changes.search_root.as_deref(),
-                    );
-                    self.refresh_changed_folders(&changes.changed, |_, _, _| Mode::Automatic);
-                }
-            }
             Reply::Icons(p, generation) => {
                 if self.panes[p].generation == generation {
                     self.repaint(p);
@@ -1493,37 +1523,6 @@ impl Controller {
                     ctxmenu::Outcome::Failed(e) => {
                         self.fail(format!("メニューを実行できません: {e}"))
                     }
-                }
-            }
-            Reply::Made(p, dir, search_root, result) => {
-                self.operations -= 1;
-                match result {
-                    Ok((path, changes)) => {
-                        self.message(format!("完了: {}", shown(&path)));
-                        self.invalidate_searches([dir.as_path()], search_root.as_deref());
-                        self.refresh_changed_folders(&changes, |index, folder, pane| {
-                            // An ordinary refresh can be replaced to keep the result selected.
-                            if search_root.is_none()
-                                && index == p
-                                && folder == dir
-                                && pane.model.data.borrow().dir == dir
-                                && pane.pending.as_ref().is_none_or(|mode| {
-                                    matches!(
-                                        mode,
-                                        Mode::Refresh
-                                            | Mode::Automatic
-                                            | Mode::Sort
-                                            | Mode::Made(_)
-                                    )
-                                })
-                            {
-                                Mode::Made(path.clone())
-                            } else {
-                                Mode::Automatic
-                            }
-                        });
-                    }
-                    Err(e) => self.fail(format!("できませんでした: {e}")),
                 }
             }
             Reply::Picked(pick, path) => self.folder_picked(pick, path),
@@ -2052,32 +2051,15 @@ impl Controller {
             if let Some(gate) = smoke_gate {
                 let _ = gate.recv();
             }
-            let target = dir.join(&name);
-            let result = match kind {
-                NameKind::Rename(old) => shell::rename(&old, &name).map(|_| target),
-                NameKind::NewFolder => std::fs::create_dir(&target)
-                    .map(|_| target)
-                    .map_err(|e| e.to_string()),
-                NameKind::NewFile => std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&target)
-                    .map(|_| target)
-                    .map_err(|e| e.to_string()),
-            };
-            let result = result.map(|path| {
-                let mut changes = ChangedFolders::default();
-                changes.include(&dir);
-                changes.resolve_folders();
-                (Arc::new(path), changes)
-            });
-            post(Reply::Made(pane, dir, search_root, result));
+            let (result, changes) = run_naming(kind, &dir, &name);
+            post(Reply::name(pane, dir, search_root, changes, result));
         });
         if let Err(error) = worker {
-            self.handle(Reply::Made(
+            self.handle(Reply::name(
                 pane,
                 fallback_dir,
                 None,
+                ChangedFolders::default(),
                 Err(error.to_string()),
             ));
         }
@@ -2311,7 +2293,7 @@ impl Controller {
         let worker = smoke::file_worker_start()
             .and_then(|()| std::thread::Builder::new().spawn(move || paste_job(p, dir)));
         if let Err(error) = worker {
-            self.handle(Reply::Pasted(
+            self.handle(Reply::paste(
                 p,
                 fallback_dir,
                 HashSet::new(),
@@ -2423,17 +2405,7 @@ impl Controller {
             self.message("項目が選択されていません");
             return;
         }
-        let mut changes = DeleteChanges {
-            changed: ChangedFolders {
-                folders: paths
-                    .iter()
-                    .filter_map(|path| path.parent())
-                    .map(Path::to_path_buf)
-                    .collect(),
-                ..Default::default()
-            },
-            search_root: self.panes[p].found.as_ref().map(|found| found.root.clone()),
-        };
+        let search_root = self.panes[p].found.as_ref().map(|found| found.root.clone());
         let panes: Vec<_> = self
             .panes
             .iter()
@@ -2461,28 +2433,37 @@ impl Controller {
         let worker = smoke::file_worker_start().and_then(|()| {
             std::thread::Builder::new().spawn(move || {
                 use std::sync::atomic::{AtomicBool, Ordering};
-                changes.changed.resolve_folders();
+                let mut changes = ChangedFolders::default();
                 let answered = Arc::new(AtomicBool::new(false));
                 let yes = answered.clone();
-                let result = shell::delete(&paths, permanent, move || {
-                    yes.store(true, Ordering::Relaxed);
-                    post(Reply::Deleting);
-                });
-                post(Reply::Deleted {
-                    changes: Some(changes),
+                let result = shell::delete(
+                    &paths,
+                    permanent,
+                    move || {
+                        yes.store(true, Ordering::Relaxed);
+                        post(Reply::Deleting);
+                    },
+                    &mut changes,
+                );
+                let answered = answered.load(Ordering::Relaxed);
+                post(Reply::delete(
+                    changes,
+                    search_root.filter(|_| answered),
                     result,
-                    answered: answered.load(Ordering::Relaxed),
-                })
+                    answered,
+                ))
             })
         });
         if let Err(error) = worker {
-            self.handle(Reply::Deleted {
-                changes: None,
-                result: Err(error.to_string()),
-                answered: false,
-            });
+            self.handle(Reply::delete(
+                ChangedFolders::default(),
+                None,
+                Err(error.to_string()),
+                false,
+            ));
         }
     }
+
     fn key(&mut self, p: usize, event: slint::language::KeyEvent) -> bool {
         self.active(p);
         self.key_command(p, &event) || self.key_in_listing(p, &event)
@@ -2918,32 +2899,147 @@ impl Controller {
     }
 }
 
+impl Reply {
+    fn paste(
+        pane: usize,
+        dir: PathBuf,
+        targets: HashSet<OsString>,
+        changes: ChangedFolders,
+        result: Result<PasteOutcome, String>,
+    ) -> Self {
+        Self::FileDone(FileCompletion {
+            changes,
+            search_root: None,
+            outcome: FileOutcome::Paste(pane, dir, targets, result),
+        })
+    }
+
+    fn delete(
+        changes: ChangedFolders,
+        search_root: Option<PathBuf>,
+        result: Result<bool, String>,
+        answered: bool,
+    ) -> Self {
+        Self::FileDone(FileCompletion {
+            changes,
+            search_root,
+            outcome: FileOutcome::Delete { result, answered },
+        })
+    }
+
+    fn name(
+        pane: usize,
+        dir: PathBuf,
+        search_root: Option<PathBuf>,
+        changes: ChangedFolders,
+        result: Result<Arc<PathBuf>, String>,
+    ) -> Self {
+        Self::FileDone(FileCompletion {
+            changes,
+            search_root,
+            outcome: FileOutcome::Name(pane, dir, result),
+        })
+    }
+}
+
+fn run_naming(
+    kind: NameKind,
+    dir: &Path,
+    name: &str,
+) -> (Result<Arc<PathBuf>, String>, ChangedFolders) {
+    let target = dir.join(name);
+    let mut changes = ChangedFolders::default();
+    let rename = matches!(kind, NameKind::Rename(_));
+    let result = match kind {
+        NameKind::Rename(old) => shell::rename(&old, name, &mut changes),
+        NameKind::NewFolder => std::fs::create_dir(&target).map_err(|e| e.to_string()),
+        NameKind::NewFile => std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+    };
+    if !rename && result.is_ok() {
+        changes.include(dir);
+        changes.resolve_folders();
+    }
+    (result.map(|()| Arc::new(target)), changes)
+}
+
+/// Folders that changed or may have changed once execution started.
+/// Empty with known scope means the operation had no filesystem effects.
 #[derive(Default)]
 struct ChangedFolders {
     folders: HashSet<PathBuf>,
+    // Recursive deletions can change contents even when the selected directory survives.
+    subtrees: HashSet<PathBuf>,
     // Shell items without file paths can have sources we cannot identify.
     unknown_sources: bool,
 }
 
 impl ChangedFolders {
+    fn for_delete(items: &[PathBuf]) -> Self {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let mut changes = Self::default();
+        for item in items {
+            changes.include_parent(item);
+            if std::fs::symlink_metadata(item).is_ok_and(|metadata| {
+                metadata.is_dir()
+                    && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+            }) {
+                changes.subtrees.insert(item.clone());
+            }
+        }
+        changes.resolve_folders();
+        changes
+    }
+
+    fn include_parent(&mut self, item: &Path) {
+        if let Some(parent) = item.parent() {
+            self.include(parent);
+        }
+    }
+
     fn include(&mut self, folder: &Path) {
         self.folders.insert(folder.to_path_buf());
     }
 
     fn affects(&self, folder: &Path) -> bool {
-        self.folders.contains(folder) || self.folders.contains(&shell::shell_path(folder))
+        let normalized = shell::shell_path(folder);
+        self.folders.contains(folder)
+            || self.folders.contains(&normalized)
+            || self
+                .subtrees
+                .iter()
+                .any(|root| normalized.starts_with(root))
+    }
+
+    fn affects_search(&self, root: &Path) -> bool {
+        let root = shell::shell_path(root);
+        self.folders
+            .iter()
+            .any(|folder| shell::shell_path(folder).starts_with(&root))
+            || self
+                .subtrees
+                .iter()
+                .any(|path| path.starts_with(&root) || root.starts_with(path))
     }
 
     // Keep the request spelling for reads in flight and the resolved spelling
     // for panes whose listing was already canonicalized.
     fn resolve_folders(&mut self) {
-        let resolved: Vec<_> = self
-            .folders
+        Self::resolve_paths(&mut self.folders);
+        Self::resolve_paths(&mut self.subtrees);
+    }
+
+    fn resolve_paths(paths: &mut HashSet<PathBuf>) {
+        let resolved: Vec<_> = paths
             .iter()
             .filter_map(|folder| std::fs::canonicalize(folder).ok())
             .collect();
-        self.folders = self
-            .folders
+        *paths = paths
             .drain()
             .chain(resolved)
             .map(|folder| shell::shell_path(&folder))
@@ -2974,7 +3070,7 @@ fn paste_job(p: usize, dir: PathBuf) {
         .as_ref()
         .map_err(Clone::clone)
         .and_then(|_| run_paste(p, &dir, &destinations, &mut changes));
-    post(Reply::Pasted(p, dir, destinations.take(), changes, result));
+    post(Reply::paste(p, dir, destinations.take(), changes, result));
 }
 fn run_paste(
     p: usize,
@@ -2992,10 +3088,7 @@ fn run_paste(
     };
     if clip.paths.is_none() {
         // Shell items without paths: the Windows copy engine resolves conflicts itself.
-        changes.include(dir);
-        changes.resolve_folders();
-        changes.unknown_sources = moved;
-        return shell::paste_shell_items(dir, &clip, destinations).map(done);
+        return shell::paste_shell_items(dir, &clip, destinations, changes).map(done);
     }
     let paths = clip.paths.unwrap();
     let mut ids = pathid::Idents::default();
@@ -3008,9 +3101,7 @@ fn run_paste(
         if moved {
             return Err("切り取った項目は既にこのフォルダにあります".into());
         }
-        changes.include(dir);
-        changes.resolve_folders();
-        return shell::duplicate(&paths, dir, destinations).map(done);
+        return shell::duplicate(&paths, dir, destinations, changes).map(done);
     }
     // Blocks this worker until the user answers; a closed window counts as Cancel.
     let mut ask = |question: paste::Question| {
@@ -3028,29 +3119,22 @@ fn run_paste(
         };
         return Ok(cancelled);
     };
-    // Record possible changes before transfer so partial success also survives an error.
-    if !plan.ops.is_empty() || !plan.replacements.is_empty() || !plan.merged.is_empty() {
+    let transferred = shell::transfer(&plan, Some(destinations), changes);
+    if !changes.folders.is_empty() {
+        // Refresh the paste destination even for a nested merge, for selection and comparison.
         changes.include(dir);
-        for op in &plan.ops {
-            changes.include(&op.dir);
-        }
-        if moved {
-            for source in plan.ops.iter().map(|op| &op.source).chain(&plan.merged) {
-                if let Some(parent) = source.parent() {
-                    changes.include(parent);
-                }
-            }
-        }
         changes.resolve_folders();
     }
-    // `transfer` verifies the plan against the disk right before it changes anything.
     let shell::Transferred {
         aborted,
         missed,
         kept,
-    } = shell::transfer(&plan, Some(destinations))?;
+    } = transferred?;
     if moved && !aborted {
-        plan.remove_emptied();
+        for folder in plan.remove_emptied() {
+            changes.include_parent(folder);
+        }
+        changes.resolve_folders();
         if !plan.skipped && !missed {
             shell::finish_cut(clip.sequence, &paths);
         }

@@ -1,4 +1,6 @@
-use super::{CONTROLLER, Controller, Mode, Reply, Saved, finder, listing, post, shell};
+use super::{
+    CONTROLLER, ChangedFolders, Controller, Mode, Reply, Saved, finder, listing, post, shell,
+};
 use crate::listing::{Entry, Selection};
 use crate::rows::{Snapshot, Special};
 use std::{
@@ -345,17 +347,14 @@ impl Controller {
 
     /// A changed folder affects a walk rooted there or a walk that supplied the
     /// mutated result, including results reached by following links.
-    pub(super) fn invalidate_searches<'a>(
+    pub(super) fn invalidate_searches(
         &mut self,
-        folders: impl IntoIterator<Item = &'a Path>,
+        changes: &ChangedFolders,
         indexed_root: Option<&Path>,
     ) {
-        let folders: Vec<_> = folders.into_iter().map(shell::shell_path).collect();
         let indexed_root = indexed_root.map(shell::shell_path);
         let affected = |root: &Path| {
-            let root = shell::shell_path(root);
-            indexed_root.as_ref() == Some(&root)
-                || folders.iter().any(|folder| folder.starts_with(&root))
+            indexed_root.as_ref() == Some(&shell::shell_path(root)) || changes.affects_search(root)
         };
         let last_query = self.tree_search.clone();
         for p in 0..self.panes.len() {

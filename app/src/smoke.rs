@@ -96,17 +96,15 @@ fn complete_delete(
 ) {
     c.operations += 1;
     c.confirming += 1;
-    c.handle(Reply::Deleted {
-        changes: Some(DeleteChanges {
-            changed: ChangedFolders {
-                folders: folders.into_iter().collect(),
-                ..Default::default()
-            },
-            search_root,
-        }),
+    c.handle(Reply::delete(
+        ChangedFolders {
+            folders: folders.into_iter().collect(),
+            ..Default::default()
+        },
+        search_root,
         result,
-        answered: false,
-    });
+        false,
+    ));
 }
 fn check_naming_in_progress(ui: &App, c: &Rc<RefCell<Controller>>) -> Result<(), String> {
     expect(
@@ -2420,7 +2418,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.operations += 1;
                     let mut changes = ChangedFolders::default();
                     changes.include(&dir);
-                    c.handle(Reply::Pasted(0, dir, HashSet::from(["partial.txt".into()]), changes, Ok(PasteOutcome {
+                    c.handle(Reply::paste(0, dir, HashSet::from(["partial.txt".into()]), changes, Ok(PasteOutcome {
                         aborted: true,
                         ..Default::default()
                     })));
@@ -2438,7 +2436,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.operations += 1;
                     let mut changes = ChangedFolders::default();
                     changes.include(&dir);
-                    c.handle(Reply::Pasted(0, dir, HashSet::new(), changes, Ok(PasteOutcome::default())));
+                    c.handle(Reply::paste(0, dir, HashSet::new(), changes, Ok(PasteOutcome::default())));
                     expect(!c.panes[0].stale && c.panes[0].generation == generation, "paste into the old folder leaves navigation alone")?;
                 }
                 148 => {
@@ -2450,7 +2448,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let dir = root.join("paste-refresh-left");
                     let mut changes = ChangedFolders::default();
                     changes.include(&dir);
-                    c.handle(Reply::Pasted(0, dir, HashSet::new(), changes, Ok(PasteOutcome::default())));
+                    c.handle(Reply::paste(0, dir, HashSet::new(), changes, Ok(PasteOutcome::default())));
                     expect(c.panes[0].generation == generation, "paste into the old folder does not reload the new folder")?;
                     c.navigate(0, root.join("paste-refresh-left"), Mode::New(None));
                 }
@@ -2476,7 +2474,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.operations += 1;
                     let mut changes = ChangedFolders::default();
                     changes.include(&dir);
-                    c.handle(Reply::Pasted(0, dir, HashSet::from(["compared-paste.txt".into()]), changes, Ok(PasteOutcome::default())));
+                    c.handle(Reply::paste(0, dir, HashSet::from(["compared-paste.txt".into()]), changes, Ok(PasteOutcome::default())));
                     expect(c.panes[0].stale && c.panes[1].generation == generations[1], "paste preserves the staged two-sided refresh")?;
                     c.complete(1, generations[1], Ok(right));
                 }
@@ -2506,12 +2504,9 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                             if !searched(&c, "item-*") { return Ok(false); }
                             expect(found(&c) == ["item-keep.txt", "nested\\item-delete.txt"], "both files are indexed before deletion")?;
                             let mut c = c.borrow_mut();
-                            let changes = DeleteChanges {
-                                changed: ChangedFolders {
-                                    folders: HashSet::from([tree.join("nested"), tree.clone()]),
-                                    ..Default::default()
-                                },
-                                search_root: Some(tree.clone()),
+                            let changes = ChangedFolders {
+                                folders: HashSet::from([tree.join("nested"), tree.clone()]),
+                                ..Default::default()
                             };
                             c.operations += 1;
                             c.confirming += 1;
@@ -2536,7 +2531,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                                 6 => Err("forced delete failure after removing an item".into()),
                                 _ => Ok(false),
                             };
-                            c.handle(Reply::Deleted { changes: Some(changes), result, answered: true });
+                            c.handle(Reply::delete(changes, Some(tree.clone()), result, true));
                         }
                         _ => {
                             if !idle(&c) { return Ok(false); }
@@ -2654,7 +2649,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         let mut changes = ChangedFolders::default();
                         changes.include(&dst);
                         c.operations += 1;
-                        c.handle(Reply::Pasted(0, dst, HashSet::from(["copy.txt".into()]), changes, Ok(PasteOutcome::default())));
+                        c.handle(Reply::paste(0, dst, HashSet::from(["copy.txt".into()]), changes, Ok(PasteOutcome::default())));
                     }
                 }
                 180..=181 => {
@@ -2686,7 +2681,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         Ok(PasteOutcome { moved: true, aborted: true, ..Default::default() })
                     };
                     c.operations += 1;
-                    c.handle(Reply::Pasted(0, dst, HashSet::from([name.into()]), changes, result));
+                    c.handle(Reply::paste(0, dst, HashSet::from([name.into()]), changes, result));
                 }
                 182 => {
                     if !idle(&c) { return Ok(false); }
@@ -2819,7 +2814,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     changes.include(&dst);
                     let before = c.searches;
                     c.operations += 1;
-                    c.handle(Reply::Pasted(1, dst, HashSet::from(["item-move.txt".into()]), changes, Ok(PasteOutcome { moved: true, aborted: true, ..Default::default() })));
+                    c.handle(Reply::paste(1, dst, HashSet::from(["item-move.txt".into()]), changes, Ok(PasteOutcome { moved: true, aborted: true, ..Default::default() })));
                     expect(c.searches == before + 4, "the move restarts each affected search once")?;
                     expect(c.tree_search == "item-?*", "background refresh preserves the last manually entered query")?;
                 }
@@ -2834,7 +2829,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let mut changes = ChangedFolders::default();
                     changes.include(&dst);
                     c.operations += 1;
-                    c.handle(Reply::Pasted(1, dst, HashSet::from(["item-copy.txt".into()]), changes, Ok(PasteOutcome::default())));
+                    c.handle(Reply::paste(1, dst, HashSet::from(["item-copy.txt".into()]), changes, Ok(PasteOutcome::default())));
                 }
                 196 => {
                     if !idle(&c) { return Ok(false); }
@@ -2923,7 +2918,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let mut changes = ChangedFolders::default();
                     changes.include(&dir);
                     c.operations += 1;
-                    c.handle(Reply::Made(0, dir, None, Ok((Arc::new(target), changes))));
+                    c.handle(Reply::name(0, dir, None, changes, Ok(Arc::new(target))));
                     expect(c.panes[0].stale && [0, 1].map(|p| c.panes[p].generation) == generations, "naming preserves both staged comparison reads")?;
                     c.complete(1, generations[1], Ok(before[1].clone()));
                 }
@@ -2941,7 +2936,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let mut changes = ChangedFolders::default();
                     changes.include(&dir);
                     c.operations += 1;
-                    c.handle(Reply::Made(0, dir, None, Ok((Arc::new(target), changes))));
+                    c.handle(Reply::name(0, dir, None, changes, Ok(Arc::new(target))));
                     expect(c.panes[0].generation == generation && !c.panes[0].stale, "naming leaves navigation to another folder alone")?;
                 }
                 209 => {
@@ -2951,7 +2946,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let dir = c.data(0).dir.clone();
                     let generations = [0, 1].map(|p| c.panes[p].generation);
                     c.operations += 1;
-                    c.handle(Reply::Made(0, dir, None, Err("forced naming failure".into())));
+                    c.handle(Reply::name(0, dir, None, ChangedFolders::default(), Err("forced naming failure".into())));
                     expect([0, 1].map(|p| c.panes[p].generation) == generations, "failed naming does not reload either pane")?;
                     s.pass("naming preserves staged comparison and navigation and skips reload on failure");
                 }
@@ -2962,7 +2957,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     changes.include(&dir);
                     let generations = [0, 1].map(|p| c.panes[p].generation);
                     c.operations += 1;
-                    c.handle(Reply::Made(0, dir.clone(), None, Ok((Arc::new(dir.join("late-made.txt")), changes))));
+                    c.handle(Reply::name(0, dir.clone(), None, changes, Ok(Arc::new(dir.join("late-made.txt")))));
                     expect([0, 1].map(|p| c.panes[p].generation) == generations, "naming leaves panels alone after navigation completed")?;
 
                     let before = c.data(1);
@@ -2977,7 +2972,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let mut changes = ChangedFolders::default();
                     changes.include(&dir);
                     c.operations += 1;
-                    c.handle(Reply::Made(0, dir, None, Ok((Arc::new(target), changes))));
+                    c.handle(Reply::name(0, dir, None, changes, Ok(Arc::new(target))));
                     expect(c.panes[1].stale && c.panes[1].generation == generation, "naming marks an in-flight listing stale")?;
                     c.complete(1, generation, Ok(before));
                 }

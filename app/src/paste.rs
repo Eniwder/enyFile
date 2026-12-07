@@ -467,17 +467,19 @@ impl Plan {
     /// After a move: remove merged source folders that ended up empty (skipped items stay).
     /// A junction or folder symlink is left alone: removing the link succeeds whatever its
     /// target holds, and the user moved the contents, not the link.
-    pub fn remove_emptied(&self) {
+    pub fn remove_emptied(&self) -> Vec<&Path> {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let mut removed = Vec::new();
         for dir in &self.merged {
             let link = std::fs::symlink_metadata(dir).map_or(true, |m| {
                 m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             });
-            if !link {
-                let _ = std::fs::remove_dir(dir);
+            if !link && std::fs::remove_dir(dir).is_ok() {
+                removed.push(dir.as_path());
             }
         }
+        removed
     }
 }
 
@@ -601,7 +603,7 @@ mod tests {
             .unwrap();
             assert_eq!(asked, 3);
             assert!(plan.skipped);
-            let result = crate::shell::transfer(&plan, None).unwrap();
+            let result = crate::shell::transfer(&plan, None, &mut Default::default()).unwrap();
             assert!(!result.aborted && !result.missed);
             assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"a");
             assert_eq!(std::fs::read(dst.join("b.txt")).unwrap(), b"one");

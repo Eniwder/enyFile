@@ -1030,10 +1030,22 @@ pub struct Transferred {
 pub fn transfer(
     plan: &crate::paste::Plan,
     destinations: Option<&PasteDestinations>,
+    changes: &mut crate::ChangedFolders,
 ) -> Result<Transferred, String> {
     // The last check before anything is renamed or overwritten.
     let inside = plan.verify()?;
     let direct = beyond_shell(plan, &inside)?;
+    // Execution can leave changes behind on error, including a failed restoration.
+    for replacement in &plan.replacements {
+        changes.include_parent(&replacement.path);
+    }
+    for step in &plan.ops {
+        changes.include(&step.dir);
+        if plan.moved {
+            changes.include_parent(&step.source);
+        }
+    }
+    changes.resolve_folders();
     let aside = set_aside(
         plan.replacements
             .iter()
@@ -1360,6 +1372,7 @@ pub fn duplicate(
     paths: &[PathBuf],
     destination: &Path,
     destinations: &PasteDestinations,
+    changes: &mut crate::ChangedFolders,
 ) -> Result<(bool, bool), String> {
     // The Shell picks the localized collision suffix and may add a number.
     const COLLISION_ROOM: usize = 16;
@@ -1390,6 +1403,8 @@ pub fn duplicate(
                 .map_err(|e| e.to_string())?;
         }
     }
+    changes.include(destination);
+    changes.resolve_folders();
     Ok((finish(&op)?, missed.load(Ordering::Relaxed)))
 }
 /// After moving cut items: tell the source (delete-on-paste protocol) and clear the clipboard
@@ -1434,6 +1449,7 @@ pub fn paste_shell_items(
     destination: &Path,
     clip: &Clip,
     destinations: &PasteDestinations,
+    changes: &mut crate::ChangedFolders,
 ) -> Result<(bool, bool), String> {
     let data = clip
         .data
@@ -1454,6 +1470,9 @@ pub fn paste_shell_items(
             op.CopyItems(&items, &target)
         }
         .map_err(|e| e.to_string())?;
+        changes.include(destination);
+        changes.resolve_folders();
+        changes.unknown_sources = clip.moved;
         Ok((finish(&op)?, missed.load(Ordering::Relaxed)))
     }
 }
@@ -1471,7 +1490,7 @@ fn paste_sink(destinations: &PasteDestinations) -> (IFileOperationProgressSink, 
 
 /// F2 rename through the Shell (undoable from Explorer like any Shell rename).
 /// Names differing only in leading spaces use Win32: the Shell treats them as equal.
-pub fn rename(path: &Path, name: &str) -> Result<(), String> {
+pub fn rename(path: &Path, name: &str, changes: &mut crate::ChangedFolders) -> Result<(), String> {
     if let Some(old) = path.file_name().and_then(|n| n.to_str())
         && old != name
         && old
@@ -1483,7 +1502,10 @@ pub fn rename(path: &Path, name: &str) -> Result<(), String> {
         os_path(path)?;
         os_path(&target)?;
         // No replace flag: an existing destination must remain untouched.
-        return rename_plain(path, &target).map_err(|e| e.to_string());
+        rename_plain(path, &target).map_err(|e| e.to_string())?;
+        changes.include_parent(path);
+        changes.resolve_folders();
+        return Ok(());
     }
     let _ole = Apartment::new()?;
     let op = operation(FOF_ALLOWUNDO)?;
@@ -1491,6 +1513,8 @@ pub fn rename(path: &Path, name: &str) -> Result<(), String> {
     // SAFETY: The name buffer is NUL-terminated and lives through queuing, which captures the name.
     unsafe { op.RenameItem(&item(path)?, PCWSTR(name.as_ptr()), None) }
         .map_err(|e| e.to_string())?;
+    changes.include_parent(path);
+    changes.resolve_folders();
     match finish(&op)? {
         false => Ok(()),
         true => Err("名前の変更は中止されました".into()),
@@ -1503,6 +1527,7 @@ pub fn delete(
     paths: &[PathBuf],
     permanent: bool,
     deleting: impl Fn() + Send + Sync + 'static,
+    changes: &mut crate::ChangedFolders,
 ) -> Result<bool, String> {
     let started = Instant::now();
     crate::recovery::record(format!(
@@ -1514,7 +1539,7 @@ pub fn delete(
     } else {
         FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 | FOFX_RECYCLEONDELETE.0)
     };
-    let result = delete_inner(paths, flags, deleting);
+    let result = delete_inner(paths, flags, deleting, changes);
     crate::recovery::checkpoint(format!(
         "delete: returned; thread={:?} elapsed_ms={} result={result:?}",
         std::thread::current().id(),
@@ -1527,12 +1552,14 @@ fn delete_inner(
     paths: &[PathBuf],
     flags: FILEOPERATION_FLAGS,
     deleting: impl Fn() + Send + Sync + 'static,
+    changes: &mut crate::ChangedFolders,
 ) -> Result<bool, String> {
     let _ole = Apartment::new()?;
     let op = operation(flags)?;
     let operation = std::thread::current().id();
     // The first PreDeleteItem is delivered after the Shell's confirmation.
-    let once = AtomicBool::new(false);
+    let started = Arc::new(AtomicBool::new(false));
+    let once = started.clone();
     let deleting = move || {
         if !once.swap(true, Ordering::Relaxed) {
             crate::recovery::record(format!(
@@ -1560,13 +1587,18 @@ fn delete_inner(
                 .map_err(|e| e.to_string())?;
         }
     }
-    let aborted = finish_reported(&op, |hr, aborted| {
+    let candidates = crate::ChangedFolders::for_delete(paths);
+    let result = finish_reported(&op, |hr, aborted| {
         crate::recovery::record(format!(
             "delete: PerformOperations; thread={:?} HRESULT=0x{:08X} aborted={aborted:?}",
             operation, hr.0 as u32,
         ));
-    })?;
-    Ok(aborted || missed.load(Ordering::Relaxed))
+    });
+    // PreDeleteItem runs after confirmation, before any item can be deleted.
+    if started.load(Ordering::Relaxed) {
+        *changes = candidates;
+    }
+    Ok(result? || missed.load(Ordering::Relaxed))
 }
 
 /// Starts in the file's own folder, as from Explorer: without it a .bat or .exe would run in
@@ -2238,12 +2270,12 @@ mod tests {
         let target = root.join("Folder");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("keep.txt"), "contents").unwrap();
-        let result = rename(&source, "Folder");
+        let result = rename(&source, "Folder", &mut Default::default());
         let renamed = target.join("keep.txt").is_file() && !source.exists();
         // A real collision must fail without replacing either folder.
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("source.txt"), "source").unwrap();
-        let collision = rename(&source, "Folder");
+        let collision = rename(&source, "Folder", &mut Default::default());
         let preserved = source.join("source.txt").is_file() && target.join("keep.txt").is_file();
         std::fs::remove_dir_all(&root).unwrap();
         assert!(result.is_ok() && renamed, "rename result: {result:?}");
@@ -2398,7 +2430,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(transfer(&plan, None).unwrap_err().contains("victim."));
+        assert!(
+            transfer(&plan, None, &mut Default::default())
+                .unwrap_err()
+                .contains("victim.")
+        );
         let copy = crate::paste::Plan {
             ops: vec![crate::paste::Op {
                 source: dotted.clone(),
@@ -2409,7 +2445,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(transfer(&copy, None).is_err());
+        assert!(transfer(&copy, None, &mut Default::default()).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
         assert_eq!(std::fs::read_to_string(&dotted).unwrap(), "junk");
         let _ = std::fs::remove_file(&dotted);
@@ -2528,9 +2564,19 @@ mod tests {
         let flags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
         let confirmed = Arc::new(AtomicBool::new(false));
         let callback = confirmed.clone();
-        let partial = delete_inner(std::slice::from_ref(&selected), flags, move || {
-            assert!(!callback.swap(true, Ordering::Relaxed));
-        });
+        let mut changes = crate::ChangedFolders::default();
+        let partial = delete_inner(
+            std::slice::from_ref(&selected),
+            flags,
+            move || {
+                assert!(!callback.swap(true, Ordering::Relaxed));
+            },
+            &mut changes,
+        );
+        assert!(changes.affects(&root));
+        assert!(changes.affects(&selected));
+        assert!(changes.affects_search(&selected));
+        assert!(!changes.affects(&root.join("unrelated")));
         assert_eq!(partial, Ok(true));
         assert!(confirmed.load(Ordering::Relaxed));
         assert!(!selected.join("a-free.txt").exists());
@@ -2538,7 +2584,12 @@ mod tests {
 
         drop(held);
         assert_eq!(
-            delete_inner(std::slice::from_ref(&selected), flags, || {}),
+            delete_inner(
+                std::slice::from_ref(&selected),
+                flags,
+                || {},
+                &mut Default::default()
+            ),
             Ok(false)
         );
         assert!(!selected.exists());
@@ -2546,15 +2597,48 @@ mod tests {
             std::fs::read(root.join("outside.txt")).unwrap(),
             b"outside.txt"
         );
+        let mut changes = crate::ChangedFolders::default();
         assert!(
-            delete_inner(&[root.join("outside.txt.")], flags, || {
-                panic!("invalid path must fail before deletion");
-            })
+            delete_inner(
+                &[root.join("outside.txt.")],
+                flags,
+                || {
+                    panic!("invalid path must fail before deletion");
+                },
+                &mut changes
+            )
             .is_err()
         );
         assert!(root.join("outside.txt").is_file());
+        assert!(!changes.affects(&root));
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn naming_reports_the_actual_parent() {
+        use crate::{NameKind, run_naming};
+
+        let root = tree("naming-changes", &[r"nested\old.txt", r"other\keep.txt"]);
+        let nested = root.join("nested");
+        for (kind, name) in [
+            (NameKind::Rename(nested.join("old.txt")), "renamed.txt"),
+            (NameKind::NewFile, "created.txt"),
+            (NameKind::NewFolder, "folder"),
+        ] {
+            let (result, changes) = run_naming(kind, &nested, name);
+            assert!(result.unwrap().exists());
+            assert!(changes.affects(&nested));
+            assert!(changes.affects_search(&root));
+            assert!(!changes.affects(&root));
+            assert!(!changes.affects(&root.join("other")));
+        }
+        assert!(!nested.join("old.txt").exists());
+        let (result, changes) = run_naming(NameKind::NewFile, &nested, "created.txt");
+        assert!(result.is_err());
+        assert!(changes.folders.is_empty());
+        assert!(!changes.unknown_sources);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
@@ -2673,7 +2757,14 @@ mod tests {
                 assert_eq!(plan.replacements.len(), 1);
                 std::fs::write(&target, b"another application's data").unwrap();
                 let before = snapshot(&root);
-                assert!(transfer(&plan, None).unwrap_err().contains("変わった"));
+                let mut changes = crate::ChangedFolders::default();
+                assert!(
+                    transfer(&plan, None, &mut changes)
+                        .unwrap_err()
+                        .contains("変わった")
+                );
+                assert!(changes.folders.is_empty());
+                assert!(!changes.unknown_sources);
                 assert_eq!(snapshot(&root), before);
                 std::fs::remove_dir_all(root).unwrap();
             }
@@ -2709,7 +2800,11 @@ mod tests {
         .unwrap()
         .unwrap();
         let destinations = PasteDestinations::new(&root.join("dst"));
-        let done = transfer(&plan, Some(&destinations)).unwrap();
+        let mut changes = crate::ChangedFolders::default();
+        let done = transfer(&plan, Some(&destinations), &mut changes).unwrap();
+        assert!(changes.affects(&root.join(r"src\A")));
+        assert!(changes.affects(&root.join(r"dst\A")));
+        assert!(!changes.affects(&root.join("unrelated")));
         assert!(!done.aborted && !done.missed && done.kept.is_empty());
         assert_eq!(destinations.take(), HashSet::from(["A".into()]));
         plan.remove_emptied();
@@ -2739,7 +2834,7 @@ mod tests {
         let plan = replace_plan(&root);
         assert_eq!(plan.replacements.len(), 1);
         assert_eq!(plan.replacements[0].path, root.join(r"dst\Folder"));
-        let done = transfer(&plan, None).unwrap();
+        let done = transfer(&plan, None, &mut Default::default()).unwrap();
         assert!(!done.aborted && done.kept.is_empty());
         assert_eq!(names(&root.join("dst")), ["Folder"]);
         assert_eq!(names(&root.join(r"dst\Folder")), ["new.txt"]);
@@ -2754,7 +2849,7 @@ mod tests {
             fresh: false,
             overwrites: None,
         });
-        assert!(transfer(&failing, None).is_err());
+        assert!(transfer(&failing, None, &mut Default::default()).is_err());
         assert_eq!(names(&root.join("dst")), ["Folder"]);
         assert_eq!(
             std::fs::read_to_string(root.join(r"dst\Folder\new.txt")).unwrap(),
@@ -2791,11 +2886,11 @@ mod tests {
             fresh: false,
             overwrites: None,
         });
-        assert!(transfer(&failing, None).is_err());
+        assert!(transfer(&failing, None, &mut Default::default()).is_err());
         assert_eq!(names(&root.join("c")), ["Folder"]);
         assert_eq!(names(&root.join(r"c\Folder")), ["Folder", "outer.txt"]);
         for (dir, moved) in [("c", false), ("m", true)] {
-            let done = transfer(&nested_plan(dir, moved), None).unwrap();
+            let done = transfer(&nested_plan(dir, moved), None, &mut Default::default()).unwrap();
             assert!(!done.aborted && done.kept.is_empty(), "{dir}");
             assert_eq!(names(&root.join(dir)), ["Folder"], "{dir}");
             assert_eq!(
@@ -2847,7 +2942,7 @@ mod tests {
                 .open(root.join(r"dst\B\old-b.txt"))
                 .unwrap()
         };
-        let error = transfer(&first, None).unwrap_err();
+        let error = transfer(&first, None, &mut Default::default()).unwrap_err();
         drop(held);
         assert!(
             error.contains("退避できません") && !error.contains("残っています"),
@@ -2860,7 +2955,7 @@ mod tests {
         std::fs::create_dir(root.join(r"dst\B")).unwrap();
         std::fs::write(root.join(r"dst\B\old-b.txt"), "someone else's").unwrap();
         assert!(
-            transfer(&second, None)
+            transfer(&second, None, &mut Default::default())
                 .unwrap_err()
                 .contains("確認後に変わった")
         );
@@ -2981,7 +3076,13 @@ mod tests {
         let _ole = Apartment::new().unwrap();
         let destinations = PasteDestinations::new(&root);
         assert_eq!(
-            duplicate(&[root.join("original.txt")], &root, &destinations).unwrap(),
+            duplicate(
+                &[root.join("original.txt")],
+                &root,
+                &destinations,
+                &mut Default::default()
+            )
+            .unwrap(),
             (false, false)
         );
         let copied: HashSet<_> = std::fs::read_dir(&root)
@@ -3005,7 +3106,7 @@ mod tests {
         assert!(exceeds_shell(&old, &old.with_file_name("Folder~enyfile-old"), 0, 0).unwrap());
         let _ole = Apartment::new().unwrap();
         let plan = replace_plan(&root);
-        let done = transfer(&plan, None).unwrap();
+        let done = transfer(&plan, None, &mut Default::default()).unwrap();
         assert!(
             !done.aborted && !done.missed && done.kept.is_empty(),
             "{:?}",
@@ -3048,14 +3149,15 @@ mod tests {
                 .unwrap_err()
                 .contains("中止")
         );
-        assert!(transfer(&copy, None).is_err());
+        assert!(transfer(&copy, None, &mut Default::default()).is_err());
         assert!(names(&root.join("dst")).is_empty());
         let source = root.join("src");
         assert!(
             duplicate(
                 &[source.join("short.txt"), source.join("Deep")],
                 &source,
-                &PasteDestinations::new(&source)
+                &PasteDestinations::new(&source),
+                &mut Default::default(),
             )
             .unwrap_err()
             .contains("複製を中止")
@@ -3063,7 +3165,26 @@ mod tests {
         assert_eq!(names(&source), ["Deep", "short.txt"]);
         let moved = plan(true);
         assert_eq!(beyond_shell(&moved, &[None, None]).unwrap(), [true, false]);
-        let done = transfer(&moved, None).unwrap();
+        // The Shell moves the short item first. A denied direct move must still report that change.
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(source.join(r"Deep\top.txt"))
+                .unwrap()
+        };
+        let mut changes = crate::ChangedFolders::default();
+        assert!(transfer(&moved, None, &mut changes).is_err());
+        assert!(root.join(r"dst\short.txt").is_file());
+        assert!(!source.join("short.txt").exists());
+        assert!(changes.affects(&source));
+        assert!(changes.affects(&root.join("dst")));
+        assert!(!changes.affects(&root));
+        drop(held);
+        std::fs::rename(root.join(r"dst\short.txt"), source.join("short.txt")).unwrap();
+
+        let done = transfer(&plan(true), None, &mut Default::default()).unwrap();
         assert!(!done.aborted && !done.missed);
         assert_eq!(names(&root.join("src")), Vec::<String>::new());
         assert_eq!(names(&root.join("dst")), ["Deep", "short.txt"]);
