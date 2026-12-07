@@ -14,7 +14,7 @@ pub const BASE: &[(&str, &str, &str)] = &[
     ("size-text", "サイズ", "#c8c8c8"),
     ("time-text", "日付・時刻", "#c8c8c8"),
     ("attr-text", "属性", "#a0a0a0"),
-    ("kind", "種類", "#5ea0e6"),
+    ("kind", "種類", "#719ac5"),
     ("selected-bg", "選択", "#2f4c6e"),
     ("cursor-bg", "カーソル", "#d6d6d6"),
     ("accent", "強調（件数・空き容量）", "#64a8ee"),
