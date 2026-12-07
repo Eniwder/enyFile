@@ -60,6 +60,7 @@ fn files() -> Vec<(String, u64, (u32, u32, u32))> {
         ("Backup/README.md".to_string(), 4_120, (11, 16, 48)),
         ("Projects/settings.json".to_string(), 2_210, (17, 22, 3)),
         ("Backup/settings.json".to_string(), 2_210, (9, 12, 0)),
+        ("Projects/notes-copy.txt".to_string(), 1_024, (15, 9, 20)),
         ("Projects/todo.md".to_string(), 640, (18, 9, 15)),
         ("Backup/old-notes.txt".to_string(), 2_048, (2, 18, 30)),
     ]);
@@ -308,12 +309,10 @@ fn script(root: &Path) -> Script {
 
     // Two panes: moving, opening, going back, switching sides.
     s.caption("", "enyFile — キーボードで操作する 2 ペインのファイラー");
-    s.show(2400);
+    s.show(1600);
     s.caption("↑ ↓", "カーソル移動");
     s.key("Down", 380);
     s.key("Down", 380);
-    s.key("Down", 380);
-    s.key("Up", 600);
     s.caption("Enter", "フォルダを開く");
     s.key("Enter", 1500);
     s.caption("Backspace", "親フォルダへ");
@@ -321,9 +320,7 @@ fn script(root: &Path) -> Script {
     s.caption("Tab", "反対側のペインへ");
     s.key("Tab", 1000);
     s.key("Down", 380);
-    s.key("Down", 380);
-    s.key("Down", 380);
-    s.key("Tab", 900);
+    s.key("Tab", 700);
 
     // Filter.
     s.caption("Ctrl+Shift+F", "フィルター");
@@ -347,6 +344,12 @@ fn script(root: &Path) -> Script {
     s.key("Ctrl+Shift+D", 2800);
     s.caption("Esc", "比較を終了");
     s.key("Esc", 1200);
+
+    // Scan the active pane for files with identical contents.
+    s.caption("Ctrl+D", "このペインのファイルを重複検査");
+    s.key("Ctrl+D", 2600);
+    s.caption("Esc", "重複検査を終了");
+    s.key("Esc", 800);
 
     // Properties: where a download came from, and its SHA-256.
     s.caption("rel", "名前の頭文字でカーソル移動");
@@ -376,6 +379,31 @@ fn script(root: &Path) -> Script {
     s.key("Tab", 900);
     s.caption("Ctrl+Shift+2", "2 ペインに戻す");
     s.key("Ctrl+Shift+2", 1400);
+
+    // Show the keyboard controls for permission modes before sending a request.
+    s.act(|ui, c| {
+        c.borrow_mut().open_settings();
+        ui.set_settings_agent_access(0);
+    });
+    s.0.push(Step::Wait(200));
+    s.caption("Tab → Enter", "エージェントの設定を開く");
+    for _ in 0..5 {
+        s.window_key(Key::Tab, 180);
+    }
+    s.act(|ui, _| press(ui, Key::Return.into()));
+    s.0.push(Step::Wait(300));
+    s.act(|ui, _| {
+        ui.set_settings_agent_path("".into());
+        ui.set_settings_agent_detected("空欄: 自動で検出（PATH の codex）".into());
+    });
+    s.show(800);
+    s.caption("Tab", "権限モードにフォーカス");
+    for _ in 0..4 {
+        s.window_key(Key::Tab, 280);
+    }
+    s.caption("Space", "拡張を選ぶと、書き込み先を追加できる");
+    s.typed(" ", 2000);
+    s.window_key(Key::Escape, 600);
 
     // The agent, with a stand-in for Codex that answers the same way (no model is asked).
     let (fake, photos, projects) = (
@@ -412,19 +440,6 @@ fn script(root: &Path) -> Script {
     s.key("Home", 380);
     s.key("Down", 600);
     s.key("Enter", 2000);
-    s.caption("ファイル > 設定", "エージェントが書き込める範囲とメモリ");
-    s.act(|ui, c| {
-        c.borrow_mut().open_settings();
-        ui.set_settings_tab(4);
-    });
-    s.0.push(Step::Wait(300));
-    // Not the stand-in, nor where this machine keeps Codex.
-    s.act(|ui, _| {
-        ui.set_settings_agent_path("".into());
-        ui.set_settings_agent_detected("空欄: 自動で検出（PATH の codex）".into());
-    });
-    s.show(2600);
-    s.act(|_, c| c.borrow_mut().settings_done(false));
     s.act(move |_, c| {
         let mut c = c.borrow_mut();
         c.agent_new();
