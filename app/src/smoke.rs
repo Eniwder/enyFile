@@ -1109,8 +1109,10 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let layered = {
                         use windows::Win32::UI::WindowsAndMessaging::*;
                         let h = hwnd(&ui).ok_or("no window")?;
+                        // SAFETY: Only scalar style bits are requested from the live test window.
                         let style = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
                         let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+                        // SAFETY: Both output slots are writable and use the corresponding Win32 types.
                         let _ = unsafe { GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)) };
                         style & WS_EX_LAYERED.0 != 0 && alpha == 204
                     };
@@ -1412,11 +1414,14 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         expect(ui.get_open_menu() == 1, "menu reopened")?;
                         let h = hwnd(&ui).ok_or("no window")?;
                         // HTNOWHERE: the frame press arrives without starting a real move loop.
+                        // SAFETY: The hit-test and coordinate parameters are scalars.
                         unsafe { SendMessageW(h, WM_NCLBUTTONDOWN, Some(WPARAM(HTNOWHERE as usize)), Some(LPARAM(0))) };
                         expect(ui.get_open_menu() == -1, "a press on the title bar closes the menu")?;
                         // A lone Alt, as Windows sends it (scan code 0x38), activates the bar.
                         let alt = 1 | (0x38 << 16) | (1 << 29);
+                        // SAFETY: The key code and flags are scalars.
                         unsafe { SendMessageW(h, WM_SYSKEYDOWN, Some(WPARAM(0x12)), Some(LPARAM(alt))) };
+                        // SAFETY: The key code and flags are scalars.
                         unsafe { SendMessageW(h, WM_SYSKEYUP, Some(WPARAM(0x12)), Some(LPARAM(alt | (3 << 30)))) };
                         // Not checked: on some machines (IME, resident tools) the posted Alt does
                         // not come through, though a real lone Alt works there. Checked by hand.

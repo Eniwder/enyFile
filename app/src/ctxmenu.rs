@@ -64,8 +64,12 @@ impl Menus {
     pub fn start(reply: impl Fn(Response) + Send + 'static) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<Request>();
         let (ready_tx, ready_rx) = mpsc::channel();
+        // SAFETY: The worker owns the window and dispatches initialized messages on its creating thread.
         std::thread::spawn(move || unsafe {
-            let _ole = crate::shell::Apartment::new();
+            let Ok(_ole) = crate::shell::Apartment::new() else {
+                let _ = ready_tx.send(None);
+                return;
+            };
             let Ok(instance) = GetModuleHandleW(None) else {
                 let _ = ready_tx.send(None);
                 return;
@@ -98,7 +102,7 @@ impl Menus {
             };
             let _ = ready_tx.send(Some(hwnd.0 as isize));
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if msg.message == WM_APP {
                     while let Ok(request) = rx.try_recv() {
                         reply(request.run(|request| show(hwnd, request)));
@@ -114,6 +118,7 @@ impl Menus {
     }
     pub fn show(&self, request: Request) {
         if self.tx.send(request).is_ok() {
+            // SAFETY: The request lives in the channel; the posted message carries no pointer.
             let _ = unsafe {
                 PostMessageW(
                     Some(HWND(self.hwnd as *mut _)),
@@ -136,10 +141,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let menu = current.as_ref()?;
             if let Ok(menu) = menu.cast::<IContextMenu3>() {
                 let mut result = LRESULT(0);
+                // SAFETY: Windows supplies the message parameters for this synchronous dispatch; result is writable.
                 unsafe { menu.HandleMenuMsg2(msg, wparam, lparam, Some(&mut result)) }
                     .ok()
                     .map(|_| result)
             } else if let Ok(menu) = menu.cast::<IContextMenu2>() {
+                // SAFETY: The current menu lives on this STA and Windows message parameters are forwarded in the callback.
                 unsafe { menu.HandleMenuMsg(msg, wparam, lparam) }
                     .ok()
                     .map(|_| LRESULT(0))
@@ -151,6 +158,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return result;
         }
     }
+    // SAFETY: These arguments belong to the active window procedure invocation.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -165,6 +173,7 @@ fn wide(path: &std::path::Path) -> Vec<u16> {
 unsafe fn items_menu(paths: &[PathBuf]) -> windows::core::Result<IContextMenu> {
     let array =
         crate::shell::item_array(paths).map_err(|e| windows::core::Error::new(E_FAIL, e))?;
+    // SAFETY: The Shell item array is created on this STA and stays alive through binding.
     unsafe { array.BindToHandler(None, &BHID_SFUIObject) }
 }
 unsafe fn background_menu(
@@ -172,6 +181,7 @@ unsafe fn background_menu(
     hwnd: HWND,
 ) -> windows::core::Result<IContextMenu> {
     let dir = wide(dir);
+    // SAFETY: The menu worker supplies its HWND and a live terminated path on its STA.
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dir.as_ptr()), None)?;
         let folder: IShellFolder = item.BindToHandler(None, &BHID_SFObject)?;
@@ -180,6 +190,7 @@ unsafe fn background_menu(
 }
 fn verb(menu: &IContextMenu, id: usize) -> String {
     let mut buffer = [0u16; 128];
+    // SAFETY: The writable buffer capacity is passed in UTF-16 units as required by GCS_VERBW.
     let ok = unsafe {
         menu.GetCommandString(
             id,
@@ -209,6 +220,7 @@ fn show(hwnd: HWND, request: Request) -> Outcome {
     if let Err(e) = checked {
         return Outcome::Failed(e);
     }
+    // SAFETY: The menu worker owns the owner window and menu; invocation-info pointers refer to live local strings.
     unsafe {
         // Verbs that start a program (Open, Run as administrator) start it in the items'
         // folder, as Explorer does, not in enyFile's working folder.

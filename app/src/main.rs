@@ -409,6 +409,7 @@ impl Worker {
         mail.icons.clear();
         drop(mail);
         let handle = windows::Win32::Foundation::HANDLE(self.thread.as_raw_handle());
+        // SAFETY: The join handle keeps the thread handle open through cancellation.
         let _ = unsafe { windows::Win32::System::IO::CancelSynchronousIo(handle) };
     }
     /// Keep at most one retiring worker per pane. A finished worker frees its slot.
@@ -3241,6 +3242,7 @@ fn rebuild_rendering(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Must be set before any worker threads start. On Windows ordinary hide/show
     // retains the GL context; this Slint 1.18.1 switch forces suspend/recreation.
+    // SAFETY: On Windows the standard library supports concurrent environment reads and writes.
     unsafe {
         std::env::set_var("SLINT_DESTROY_WINDOW_ON_HIDE", "1");
     }

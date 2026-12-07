@@ -40,7 +40,7 @@ cargo test --release --locked --manifest-path app/Cargo.toml   # 単体テスト
 .\app\Check.ps1 -NoBuild                              # 再ビルドを省略
 ```
 
-CI と `Check.ps1` は整形チェックと Clippy も実行し、Clippy の警告をエラーとして扱う。依存解決にはコミット済みのロックファイルを使う。`-NoBuild` でも整形・Clippy・単体テストは実行する。
+CI と `Check.ps1` は整形チェックと Clippy も実行し、Clippy の警告をエラーとして扱う。アプリの `Cargo.toml` では `clippy::undocumented_unsafe_blocks` を拒否レベルに設定している。依存解決にはコミット済みのロックファイルを使う。`-NoBuild` でも整形・Clippy・単体テストは実行する。
 
 変更後にランチャーで確認する場合は、`app/target/release/enyfile.exe` から起動したプロセスだけを終了し、通常のターゲットディレクトリで release ビルドを行う。実行中の同じ exe があるとランチャーはビルドを省略する。
 

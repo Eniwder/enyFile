@@ -50,7 +50,7 @@ impl IDataObject_Impl for Source_Impl {
         Ok(STGMEDIUM {
             tymed: TYMED_HGLOBAL.0 as u32,
             u: STGMEDIUM_0 {
-                hGlobal: global(&bytes).unwrap(),
+                hGlobal: GlobalMemory::from_bytes(&bytes).unwrap().into_raw(),
             },
             pUnkForRelease: std::mem::ManuallyDrop::new(None),
         })
@@ -59,9 +59,9 @@ impl IDataObject_Impl for Source_Impl {
         Err(E_NOTIMPL.into())
     }
     fn QueryGetData(&self, requested: *const FORMATETC) -> HRESULT {
-        // SAFETY: COM supplies a live descriptor for this call.
         if matches!(self.effect, Effect::VirtualItems)
-            && unsafe { (*requested).cfFormat } as u32 == format(w!("Shell IDList Array"))
+            // SAFETY: COM supplies a live descriptor for this call.
+            && unsafe { (*requested).cfFormat } as u32 == ClipboardFormat::ShellIdList.id()
         {
             S_OK
         } else {

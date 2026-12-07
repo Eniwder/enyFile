@@ -122,6 +122,7 @@ pub fn known_folder(index: usize) -> Option<PathBuf> {
         FOLDERID_Videos,
         FOLDERID_Music,
     ][index];
+    // SAFETY: Success returns owned, NUL-terminated task memory, copied and freed below.
     unsafe {
         let path = SHGetKnownFolderPath(&id, KNOWN_FOLDER_FLAG(0), None).ok()?;
         let result = path.to_string().ok().map(PathBuf::from);
@@ -171,6 +172,7 @@ fn set_aside_broken(file: &Path, stamp: &str) -> io::Result<PathBuf> {
         };
         let to = wide(&aside);
         // Both buffers are terminated and remain alive for the call. Flags 0 forbids replacement.
+        // SAFETY: Both owned arguments are terminated UTF-16 paths live through the call.
         match unsafe {
             MoveFileExW(
                 PCWSTR(from.as_ptr()),

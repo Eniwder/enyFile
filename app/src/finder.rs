@@ -402,10 +402,8 @@ impl Walk {
 }
 /// Sorting by name then orders the results by relative path.
 fn located(mut entry: Entry, location: &str) -> Entry {
-    entry.wide_name = format!("{location}{}", entry.name)
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    entry.wide_name =
+        crate::listing::WideName::new(location.encode_utf16().chain(entry.name.encode_utf16()));
     entry.location = location.to_string();
     entry
 }

@@ -51,6 +51,7 @@ thread_local! {
 /// that callback borrowed, so winit cannot deliver RedrawRequested until drag ends.
 pub(super) fn defer(hwnd: HWND, task: impl FnOnce() + 'static) -> WinResult<()> {
     TASKS.with(|tasks| tasks.borrow_mut().push_back(Box::new(task)));
+    // SAFETY: These application message parameters are scalar values and carry no borrowed memory.
     if let Err(error) = unsafe { PostMessageW(Some(hwnd), TASK_MESSAGE, WPARAM(0), LPARAM(0)) } {
         TASKS.with(|tasks| tasks.borrow_mut().pop_back());
         return Err(error);
@@ -67,6 +68,7 @@ pub(super) fn run_deferred() {
 fn request_frame(ui: &App) {
     let Some(hwnd) = hwnd(ui) else { return };
     if !REDRAW_PENDING.replace(true)
+        // SAFETY: These application message parameters are scalar values and carry no borrowed memory.
         && unsafe { PostMessageW(Some(hwnd), REDRAW_MESSAGE, WPARAM(0), LPARAM(0)) }.is_err()
     {
         REDRAW_PENDING.set(false);
@@ -77,6 +79,7 @@ fn request_frame(ui: &App) {
 pub(super) fn redraw(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW, RedrawWindow};
     REDRAW_PENDING.set(false);
+    // SAFETY: The window handle is passed by value and no rectangle or region pointer is supplied.
     let _ = unsafe {
         RedrawWindow(
             Some(hwnd),
@@ -102,12 +105,15 @@ impl WheelHook {
         unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if code >= 0 && wparam.0 == WM_MOUSEWHEEL as usize && lparam.0 != 0 {
                 // Windows owns this structure for the duration of this callback.
+                // SAFETY: WH_MOUSE_LL delivers a live MSLLHOOKSTRUCT for this nonnegative wheel callback.
                 let mouse = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
                 if let Some((hwnd, serial)) = WHEEL_ROUTE.get()
+                    // SAFETY: Both window APIs use only POINT/handle values.
                     && unsafe { GetAncestor(WindowFromPoint(mouse.pt), GA_ROOT) } == hwnd
                 {
                     let delta = (mouse.mouseData >> 16) as u16;
                     let position = (mouse.pt.x as u16 as u32) | ((mouse.pt.y as u16 as u32) << 16);
+                    // SAFETY: These application message parameters are scalar values and carry no borrowed memory.
                     if unsafe {
                         PostMessageW(
                             Some(hwnd),
@@ -122,10 +128,13 @@ impl WheelHook {
                     }
                 }
             }
+            // SAFETY: The original arguments are forwarded within the current hook invocation.
             unsafe { CallNextHookEx(None, code, wparam, lparam) }
         }
+        // SAFETY: None selects this process executable and the returned module is only borrowed.
         let module = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None)? };
         let hook =
+            // SAFETY: The callback resides in the executable module and has the required low-level hook ABI.
             unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(hook), Some(HINSTANCE(module.0)), 0)? };
         let serial = WHEEL_SERIAL.get().wrapping_add(1) & (usize::MAX >> 16);
         WHEEL_SERIAL.set(serial);
@@ -143,6 +152,7 @@ impl Drop for WheelHook {
             WHEEL_ROUTE.set(None);
             WHEEL_REMAINDER.set((-1, 0));
         }
+        // SAFETY: The guard owns the hook returned by SetWindowsHookExW on this UI thread.
         let _ = unsafe { UnhookWindowsHookEx(self.hook) };
     }
 }
@@ -156,6 +166,7 @@ pub(super) fn wheel(ui: &App, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         x: lparam.0 as u16 as i16 as i32,
         y: ((lparam.0 as u32 >> 16) as u16 as i16) as i32,
     };
+    // SAFETY: The coordinate conversion writes only to the live POINT passed by exclusive reference.
     if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
         return;
     }
@@ -220,6 +231,7 @@ pub struct Registration(HWND);
 impl Drop for Registration {
     fn drop(&mut self) {
         // Released before the main OLE apartment; Revoke releases Windows' COM ref.
+        // SAFETY: The successful registration is revoked on its UI OLE thread before apartment teardown.
         let _ = unsafe { RevokeDragDrop(self.0) };
     }
 }
@@ -230,6 +242,7 @@ pub fn register(hwnd: HWND, ui: slint::Weak<App>) -> WinResult<Registration> {
         state: RefCell::new(State::default()),
     }
     .into();
+    // SAFETY: The HWND belongs to the current OLE UI thread; OLE retains a COM reference on success.
     unsafe {
         RegisterDragDrop(hwnd, &target)?;
     }
@@ -279,6 +292,7 @@ fn folder_target(dir: &Path) -> WinResult<IDropTarget> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // The nul-terminated buffer lives through parsing; the returned COM interfaces
     // own their references and never retain the buffer.
+    // SAFETY: The caller is on the UI STA and wide owns a terminated string through parsing.
     unsafe {
         let item: IShellItem =
             SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None)?;
@@ -299,6 +313,7 @@ impl Target {
             state.target.take()
         };
         if let Some(target) = target {
+            // SAFETY: The interface stays on the STA where it was created.
             let _ = unsafe { target.DragLeave() };
         }
         self.highlight(-1, -1);
@@ -309,6 +324,7 @@ impl Target {
         let mut state = std::mem::take(&mut *self.state.borrow_mut());
         drop(state.wheel.take());
         if let Some(target) = state.target.take() {
+            // SAFETY: The interface stays on the STA where it was created.
             let _ = unsafe { target.DragLeave() };
         }
         self.highlight(-1, -1);
@@ -317,7 +333,7 @@ impl Target {
         &self,
         keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
-        effect: *mut DROPEFFECT,
+        effect: &mut DROPEFFECT,
         final_check: bool,
     ) -> WinResult<()> {
         let result = self.over(keys, pt, effect, final_check);
@@ -339,6 +355,7 @@ impl Target {
             return None;
         }
         let mut point = POINT { x: pt.x, y: pt.y };
+        // SAFETY: The coordinate conversion writes only to the live POINT passed by exclusive reference.
         if !unsafe { ScreenToClient(self.hwnd, &mut point) }.as_bool() {
             return None;
         }
@@ -391,17 +408,10 @@ impl Target {
         &self,
         keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
-        effect: *mut DROPEFFECT,
+        effect: &mut DROPEFFECT,
         final_check: bool,
     ) -> WinResult<()> {
-        // OLE supplies a valid, writable in/out effect pointer for every callback.
-        if effect.is_null() {
-            return Err(E_POINTER.into());
-        }
-        let allowed = unsafe { *effect };
-        unsafe {
-            *effect = DROPEFFECT_NONE;
-        }
+        let allowed = std::mem::replace(effect, DROPEFFECT_NONE);
         let Some((dir, pane, row)) = self.destination(pt) else {
             self.leave_folder();
             return Ok(());
@@ -456,6 +466,7 @@ impl Target {
                 return Ok(());
             };
             let target = folder_target(&dir)?;
+            // SAFETY: All interfaces are live on the UI STA and chosen is exclusive in/out storage for the call.
             let target = unsafe {
                 target.DragEnter(&data, keys, *pt, &mut chosen)?;
                 target
@@ -467,12 +478,11 @@ impl Target {
         };
         self.state.borrow_mut().move_only = same_pane;
         if let Some(target) = target {
+            // SAFETY: The target belongs to the UI STA and chosen is exclusive in/out storage.
             unsafe {
                 target.DragOver(keys, *pt, &mut chosen)?;
             }
-            unsafe {
-                *effect = chosen;
-            }
+            *effect = chosen;
             if chosen != DROPEFFECT_NONE {
                 self.highlight(pane, row);
             } else {
@@ -491,15 +501,18 @@ impl IDropTarget_Impl for Target_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
+        // SAFETY: OLE supplies exclusive access to the initialized in/out value
+        // for this callback. as_mut also permits a defensive null check.
+        let Some(effect) = (unsafe { effect.as_mut() }) else {
+            self.end_drag();
+            return Err(E_POINTER.into());
+        };
         self.end_drag();
         let data = data.as_ref().cloned();
         let paths = match data.as_ref().map(shell::hdrop_paths).transpose() {
             Ok(paths) => paths.flatten().unwrap_or_default(),
             Err(error) => {
-                // SAFETY: OLE owns this writable callback pointer; null is not dereferenced.
-                if let Some(effect) = unsafe { effect.as_mut() } {
-                    *effect = DROPEFFECT_NONE;
-                }
+                *effect = DROPEFFECT_NONE;
                 return Err(error);
             }
         };
@@ -526,6 +539,12 @@ impl IDropTarget_Impl for Target_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
+        // SAFETY: OLE supplies exclusive access to the initialized in/out value
+        // for this callback. as_mut also permits a defensive null check.
+        let Some(effect) = (unsafe { effect.as_mut() }) else {
+            self.end_drag();
+            return Err(E_POINTER.into());
+        };
         self.update_drag(keys, pt, effect, false)
     }
     fn DragLeave(&self) -> WinResult<()> {
@@ -539,6 +558,12 @@ impl IDropTarget_Impl for Target_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> WinResult<()> {
+        // SAFETY: OLE supplies exclusive access to the initialized in/out value
+        // for this callback. as_mut also permits a defensive null check.
+        let Some(effect) = (unsafe { effect.as_mut() }) else {
+            self.end_drag();
+            return Err(E_POINTER.into());
+        };
         let _transfer = NativeDrop(DROPPING.replace(true));
         let wheel = self.state.borrow_mut().wheel.take();
         drop(wheel); // No interception while Shell transfer/conflict dialogs are open.
@@ -555,9 +580,7 @@ impl IDropTarget_Impl for Target_Impl {
                     .all(|(a, b)| a.as_os_str() == b.as_os_str())
         });
         if !unchanged {
-            if let Some(effect) = unsafe { effect.as_mut() } {
-                *effect = DROPEFFECT_NONE;
-            }
+            *effect = DROPEFFECT_NONE;
             self.end_drag();
             return Ok(());
         }
@@ -573,26 +596,24 @@ impl IDropTarget_Impl for Target_Impl {
             keys
         };
         self.highlight(-1, -1);
-        // SAFETY: update_drag succeeded, including its null check. OLE keeps the writable
-        // effect pointer alive throughout this callback; none of our state retains it.
-        let delegated = target.is_some() && unsafe { *effect } != DROPEFFECT_NONE;
-        let result = if unsafe { *effect } != DROPEFFECT_NONE {
+        let delegated = target.is_some() && *effect != DROPEFFECT_NONE;
+        let result = if *effect != DROPEFFECT_NONE {
             if let Some(target) = target {
+                // SAFETY: The callback borrow is exclusive and live through delegation; data and target stay on the UI STA.
                 unsafe { target.Drop(data.as_ref(), keys, *pt, effect) }
             } else {
                 Ok(())
             }
         } else {
             if let Some(target) = target {
+                // SAFETY: The interface stays on the STA where it was created.
                 let _ = unsafe { target.DragLeave() };
             }
             Ok(())
         };
         self.end_drag();
         if let Err(error) = &result {
-            unsafe {
-                *effect = DROPEFFECT_NONE;
-            }
+            *effect = DROPEFFECT_NONE;
             if let Some(ui) = self.ui.upgrade() {
                 ui.set_message(format!("ドロップできません: {error}").into());
                 ui.set_message_error(true);

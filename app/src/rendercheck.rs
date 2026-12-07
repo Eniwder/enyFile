@@ -43,6 +43,7 @@ pub fn start(
                 }
                 let mut alpha = 0;
                 let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                // SAFETY: The alpha and flag outputs are live writable values with the API types.
                 unsafe { windows::Win32::UI::WindowsAndMessaging::GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)) }.map_err(|e| e.to_string())?;
                 let expected = (controller.config.opacity * 255.0).round() as u8;
                 if alpha != expected { return Err(format!("opacity not restored: {alpha} != {expected}")); }
@@ -58,6 +59,7 @@ pub fn start(
                 use windows::Win32::{System::SystemServices::GUID_SESSION_DISPLAY_STATUS, UI::WindowsAndMessaging::*};
                 for state in [0, 1] {
                     let setting = Setting { guid: GUID_SESSION_DISPLAY_STATUS, len: 4, state };
+                    // SAFETY: The repr(C) payload matches the notification layout and stays live through synchronous dispatch.
                     unsafe { SendMessageW(h, WM_POWERBROADCAST, Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)), Some(LPARAM(&setting as *const _ as isize))); }
                 }
                 stage = 3;
@@ -73,6 +75,7 @@ pub fn start(
                 // Check normal close still terminates the until-quit event loop.
                 let ui = c.borrow().ui.upgrade();
                 if let Some(h) = ui.as_ref().and_then(hwnd) {
+                    // SAFETY: WM_CLOSE takes no pointer parameters.
                     unsafe { windows::Win32::UI::WindowsAndMessaging::SendMessageW(h, windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, None, None); }
                 }
             } else {

@@ -416,7 +416,7 @@ mod tests {
             attributes: 0x20,
             type_name: "".into(),
             directory,
-            wide_name: name.encode_utf16().chain(Some(0)).collect(),
+            wide_name: crate::listing::WideName::new(name.encode_utf16()),
             type_icon: crate::icons::type_key("", directory),
             icon: crate::icons::type_key("", directory),
         }

@@ -34,12 +34,26 @@ pub struct Entry {
     /// Windows' file type name, e.g. "JSON ソース ファイル".
     pub type_name: Arc<str>,
     pub directory: bool,
-    pub wide_name: Vec<u16>,
+    pub wide_name: WideName,
     /// Icon of the kind (extension / folder), always available after `read`.
     pub type_icon: crate::icons::Key,
     /// Icon of this very file (exe, lnk, ...), filled in later; equals `type_icon` otherwise.
     pub icon: crate::icons::Key,
 }
+/// Cached UTF-16 sort key with a trailing NUL for StrCmpLogicalW.
+#[derive(Clone, Debug)]
+pub struct WideName(Vec<u16>);
+
+impl WideName {
+    pub fn new(units: impl Iterator<Item = u16>) -> Self {
+        Self(units.chain(Some(0)).collect())
+    }
+
+    fn as_pcwstr(&self) -> PCWSTR {
+        PCWSTR(self.0.as_ptr())
+    }
+}
+
 impl Entry {
     pub fn hidden(&self) -> bool {
         self.attributes & 0x2 != 0
@@ -160,7 +174,7 @@ fn scan_entries<T>(
 /// The list entry for `raw` in `dir`. Call on a thread with COM initialized.
 pub fn entry(dir: &Path, raw: Raw) -> Entry {
     let name = raw.name.to_string_lossy().into_owned();
-    let wide_name = raw.name.encode_wide().chain(Some(0)).collect();
+    let wide_name = WideName::new(raw.name.encode_wide());
     let directory = raw.directory;
     let (stem, ext) = match name.rfind('.') {
         Some(dot) if dot > 0 && !directory => {
@@ -222,6 +236,7 @@ fn type_name(ext: &str, directory: bool) -> Arc<str> {
     } else {
         FILE_ATTRIBUTE_NORMAL
     };
+    // SAFETY: probe is terminated and info has the ABI size supplied to SHGetFileInfoW.
     let ok = unsafe {
         SHGetFileInfoW(
             PCWSTR(probe.as_ptr()),
@@ -337,10 +352,13 @@ pub struct Volume {
 pub fn volume(dir: &Path) -> Option<Volume> {
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut root = [0u16; 512];
+    // SAFETY: The path is NUL-terminated and root is writable with the slice capacity.
     unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.ok()?;
     let mut free = 0u64;
+    // SAFETY: Successful GetVolumePathNameW supplies a terminated root; free is writable for the call.
     unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), Some(&mut free), None, None) }.ok()?;
     let mut name = [0u16; 261];
+    // SAFETY: The same terminated root remains live and the volume name buffer is passed as a mutable slice.
     let _ = unsafe {
         GetVolumeInformationW(
             PCWSTR(root.as_ptr()),
@@ -379,6 +397,7 @@ pub struct Drive {
 /// call on the drive thread only.
 pub fn drives() -> Vec<Drive> {
     let mut buffer = [0u16; 512];
+    // SAFETY: The slice supplies the output capacity in UTF-16 units.
     let len = unsafe { GetLogicalDriveStringsW(Some(&mut buffer)) } as usize;
     buffer[..len.min(buffer.len())]
         .split(|&c| c == 0)
@@ -389,6 +408,7 @@ pub fn drives() -> Vec<Drive> {
             let letter = root_text.trim_end_matches('\\').to_string();
             // The Shell's display name, e.g. "C_SSD (C:)" or "DVD RW ドライブ (E:)".
             let mut info = SHFILEINFOW::default();
+            // SAFETY: The terminated root stays live and info matches the supplied struct size.
             unsafe {
                 SHGetFileInfoW(
                     PCWSTR(wide.as_ptr()),
@@ -405,6 +425,7 @@ pub fn drives() -> Vec<Drive> {
                 .trim()
                 .to_string();
             let (mut free, mut total) = (0u64, 0u64);
+            // SAFETY: The terminated root is readable and both requested sizes have writable u64 storage.
             let _ = unsafe {
                 GetDiskFreeSpaceExW(
                     PCWSTR(wide.as_ptr()),
@@ -432,8 +453,8 @@ pub fn drives() -> Vec<Drive> {
 /// Explorer's name order (natural, case ignored), folders first.
 pub fn name_order(a: &Entry, b: &Entry) -> std::cmp::Ordering {
     b.directory.cmp(&a.directory).then_with(|| {
-        unsafe { StrCmpLogicalW(PCWSTR(a.wide_name.as_ptr()), PCWSTR(b.wide_name.as_ptr())) }
-            .cmp(&0)
+        // SAFETY: WideName owns terminated storage for the duration of this comparison.
+        unsafe { StrCmpLogicalW(a.wide_name.as_pcwstr(), b.wide_name.as_pcwstr()) }.cmp(&0)
     })
 }
 pub fn sort(rows: &mut [Entry], column: usize, descending: bool) {
@@ -785,7 +806,7 @@ mod tests {
                 type_icon: crate::icons::type_key("", false),
                 icon: crate::icons::type_key("", false),
                 directory: false,
-                wide_name: vec![48 + i as u16, 0],
+                wide_name: WideName::new(std::iter::once(48 + i as u16)),
             })
             .collect()
     }

@@ -5,7 +5,10 @@
 //! another CLI gets its own module next to it.
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    os::windows::{io::AsRawHandle, process::CommandExt},
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -172,42 +175,44 @@ pub enum Event {
 }
 
 /// Kills the CLI and everything it started when cancelled or when the filer exits.
-struct Job(HANDLE);
-// The handle is only used for job calls, which are thread safe.
-unsafe impl Send for Job {}
+struct Job(OwnedHandle);
 impl Job {
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
     fn new() -> Result<Self, String> {
+        // SAFETY: no optional pointers are supplied. Success transfers a
+        // CloseHandle-owned kernel handle into OwnedHandle.
+        let job = unsafe {
+            let handle = CreateJobObjectW(None, None).map_err(|e| e.to_string())?;
+            Self(OwnedHandle::from_raw_handle(handle.0))
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the job is live and limits matches the layout and size
+        // required by JobObjectExtendedLimitInformation.
         unsafe {
-            let job = Job(CreateJobObjectW(None, None).map_err(|e| e.to_string())?);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             SetInformationJobObject(
-                job.0,
+                job.handle(),
                 JobObjectExtendedLimitInformation,
                 &limits as *const _ as *const _,
                 size_of_val(&limits) as u32,
             )
             .map_err(|e| e.to_string())?;
-            Ok(job)
         }
+        Ok(job)
     }
 
     fn for_child(child: &std::process::Child) -> Result<Self, String> {
         let job = Self::new()?;
         // Assign the suspended process before it can start any descendants.
-        unsafe { AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())) }
+        // SAFETY: Both the owned job and the Child-owned process handles stay open through assignment.
+        unsafe { AssignProcessToJobObject(job.handle(), HANDLE(child.as_raw_handle())) }
             .map_err(|e| e.to_string())?;
         Ok(job)
     }
 }
-impl Drop for Job {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
 #[derive(Default)]
 struct Shared {
     job: Mutex<Option<Job>>,
@@ -224,8 +229,9 @@ impl Shared {
     fn stop(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         if let Some(job) = &*self.job.lock().unwrap() {
+            // SAFETY: The mutex guard keeps the job alive for termination.
             unsafe {
-                let _ = TerminateJobObject(job.0, 1);
+                let _ = TerminateJobObject(job.handle(), 1);
             }
         }
     }
@@ -341,6 +347,7 @@ fn writable(request: &Request, mut missing: impl FnMut(&Path)) -> Vec<PathBuf> {
 }
 // std::process keeps the child process handle but closes its initial thread handle.
 fn resume_child(pid: u32) -> windows::core::Result<()> {
+    // SAFETY: THREADENTRY32 has its required size initialized. Snapshot and opened thread handles are closed by this function.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
         let mut entry = THREADENTRY32 {

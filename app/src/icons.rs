@@ -206,6 +206,7 @@ fn read_url_places(path: &Path) -> Option<Vec<String>> {
 }
 /// The shortcut's icon file and target, as stored (not resolved: resolving searches).
 fn link_places(path: &Path) -> Option<Vec<String>> {
+    // SAFETY: The worker owns an STA, the paths are NUL-terminated, and link outputs use writable slices.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -291,6 +292,7 @@ fn local(place: &str) -> bool {
         .collect();
     // DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_CDROM, DRIVE_RAMDISK (not DRIVE_REMOTE).
     matches!(
+        // SAFETY: root is a locally owned NUL-terminated string live through the call.
         unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) },
         2 | 3 | 5 | 6
     )
@@ -333,6 +335,7 @@ fn shell_icon(
         (!READY.load(Ordering::Acquire)).then(|| FIRST.lock().unwrap_or_else(|e| e.into_inner()));
     // Large icons (32 px, more with a larger Shell icon size), cut to 32 px, shown at 16
     // logical px: sharp at 100-200 % scaling.
+    // SAFETY: The path buffer is terminated and info has the exact ABI size supplied.
     let ok = unsafe {
         SHGetFileInfoW(
             PCWSTR(wide.as_ptr()),
@@ -350,6 +353,7 @@ fn shell_icon(
         return None;
     }
     let pixels = icon_pixels(info.hIcon);
+    // SAFETY: SHGFI_ICON transferred this icon handle to us and pixel extraction has finished.
     unsafe {
         let _ = DestroyIcon(info.hIcon);
     }
@@ -548,6 +552,7 @@ mod tests {
         let file = wide(&shortcut);
         let target = wide(&system.join("notepad.exe"));
         let source = wide(&system.join("shell32.dll"));
+        // SAFETY: The test STA owns the ShellLink and all path buffers are terminated through their calls.
         let save = |index| unsafe {
             let link: IShellLinkW =
                 CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
@@ -595,6 +600,7 @@ mod tests {
         ensure_path(&key, &path);
         assert!(get(&key).is_some());
         let shortcut = dir.join("program.lnk");
+        // SAFETY: The test STA owns the ShellLink and the path buffers are live and terminated.
         unsafe {
             let link: IShellLinkW =
                 CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
@@ -719,6 +725,7 @@ mod tests {
         let windows = std::env::var("SystemRoot").unwrap();
         let shortcut = |name: &str, target: &str, icon: &str| {
             let path = dir.join(name);
+            // SAFETY: The test STA owns the ShellLink and the path buffers are live and terminated.
             unsafe {
                 let link: IShellLinkW =
                     CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();

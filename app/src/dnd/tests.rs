@@ -78,6 +78,7 @@ fn shell_target_multiple_copy_move_and_drag_cancel() {
     ] {
         let f = Fixture::new(tag);
         let paths = f.paths();
+        // SAFETY: The Shell item array is created on this STA and stays alive through binding.
         let data: IDataObject = unsafe {
             shell::item_array(&paths)
                 .unwrap()
@@ -88,6 +89,7 @@ fn shell_target_multiple_copy_move_and_drag_cancel() {
         let point = POINTL::default();
         let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
         let mut effect = allowed;
+        // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
         unsafe {
             target
                 .DragEnter(&data, MODIFIERKEYS_FLAGS(keys | 1), point, &mut effect)
@@ -117,6 +119,7 @@ fn shell_target_multiple_copy_move_and_drag_cancel() {
         {
             // The Shell copy worker can call back into this source STA.
             use windows::Win32::UI::WindowsAndMessaging::*;
+            // SAFETY: The thread dispatches only initialized MSG values dequeued from its own message queue.
             unsafe {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {

@@ -210,6 +210,13 @@ fn version(path: &Path) -> Option<String> {
         .as_bool()
             || fixed.is_null()
             || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+            || !fixed
+                .addr()
+                .checked_sub(block.as_ptr().addr())
+                .is_some_and(|offset| {
+                    offset <= size as usize
+                        && size as usize - offset >= std::mem::size_of::<VS_FIXEDFILEINFO>()
+                })
         {
             return None;
         }
@@ -230,6 +237,7 @@ fn streams(path: &Path) -> Vec<(String, u64)> {
     let mut data = WIN32_FIND_STREAM_DATA::default();
     let mut found = Vec::new();
     // Fails with ERROR_HANDLE_EOF when there is no stream at all (most folders).
+    // SAFETY: wide is terminated and data has the writable WIN32_FIND_STREAM_DATA layout requested by the info level.
     let Ok(handle) = (unsafe {
         FindFirstStreamW(
             PCWSTR(wide.as_ptr()),
@@ -253,10 +261,12 @@ fn streams(path: &Path) -> Vec<(String, u64)> {
         if !name.is_empty() {
             found.push((name.to_string(), data.StreamSize.max(0) as u64));
         }
+        // SAFETY: The search is still open and data matches the layout used to open it.
         if unsafe { FindNextStreamW(handle, &mut data as *mut _ as *mut _) }.is_err() {
             break;
         }
     }
+    // SAFETY: This function owns the successful stream search handle and no further calls use it.
     let _ = unsafe { FindClose(handle) };
     found
 }
@@ -324,6 +334,7 @@ fn zone_name(id: u32) -> String {
 struct Hash(BCRYPT_HASH_HANDLE);
 impl Drop for Hash {
     fn drop(&mut self) {
+        // SAFETY: Hash owns the successful BCryptCreateHash handle and destroys it exactly once.
         let _ = unsafe { BCryptDestroyHash(self.0) };
     }
 }
@@ -366,6 +377,7 @@ pub(super) fn hash_file(
     mut progress: impl FnMut(u64) -> bool,
 ) -> std::io::Result<Option<String>> {
     let mut handle = BCRYPT_HASH_HANDLE::default();
+    // SAFETY: The SHA-256 pseudo-handle is valid and the output slot is writable; CNG allocates the hash object.
     check(unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut handle, None, None, 0) })?;
     let hash = Hash(handle);
     let mut buffer = vec![0u8; 1 << 20];
@@ -380,6 +392,7 @@ pub(super) fn hash_file(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        // SAFETY: The owned hash remains valid and the slice provides the buffer length.
         check(unsafe { BCryptHashData(hash.0, &buffer[..n], 0) })?;
         done += n as u64;
         if !progress(done) {
@@ -387,6 +400,7 @@ pub(super) fn hash_file(
         }
     }
     let mut digest = [0u8; 32];
+    // SAFETY: SHA-256 needs precisely 32 bytes of writable digest storage.
     check(unsafe { BCryptFinishHash(hash.0, &mut digest, 0) })?;
     Ok(Some(digest.iter().map(|b| format!("{b:02x}")).collect()))
 }

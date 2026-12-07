@@ -16,6 +16,7 @@ fn memory() -> Value {
     use windows::Win32::System::{ProcessStatus::*, Threading::*};
     let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
     m.cb = std::mem::size_of_val(&m) as u32;
+    // SAFETY: The process pseudo-handle is valid and the writable EX struct matches the supplied byte size.
     unsafe {
         GetProcessMemoryInfo(
             GetCurrentProcess(),
@@ -34,6 +35,7 @@ fn process_cpu_ms() -> f64 {
         FILETIME::default(),
         FILETIME::default(),
     );
+    // SAFETY: The current process pseudo-handle is valid and all four FILETIME output slots are writable.
     unsafe {
         GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u).unwrap();
     }
@@ -181,6 +183,7 @@ fn ui_bench(kind: &str, path: String) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: On Windows the standard library supports concurrent environment reads and writes.
     unsafe {
         std::env::remove_var("SLINT_FONT_PATH");
         std::env::remove_var("SLINT_DEFAULT_FONT");

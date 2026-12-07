@@ -55,6 +55,7 @@ fn drop_point(ui: &App, hwnd: HWND, pane: i32, in_name: bool) -> Result<POINTL, 
         x: (x as f32 * scale) as i32,
         y: (y * scale) as i32,
     };
+    // SAFETY: The coordinate conversion writes only to the live POINT passed by exclusive reference.
     if !unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut point) }.as_bool() {
         return Err("ClientToScreen failed".into());
     }
@@ -140,6 +141,7 @@ fn check_page_tail(
             x: left.x,
             y: left.y,
         };
+        // SAFETY: The coordinate conversion writes only to the live POINT passed by exclusive reference.
         if !unsafe { ScreenToClient(hwnd, &mut client) }.as_bool() {
             return Err("ScreenToClient failed".into());
         }
@@ -178,6 +180,7 @@ fn check_page_tail(
         *c.borrow().panes[0].model.data.borrow_mut() = Arc::new(snapshot);
         c.borrow().panes[0].model.notify.reset();
         redraw(hwnd);
+        // SAFETY: The coordinate conversion writes only to the live POINT passed by exclusive reference.
         if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
             return Err("ClientToScreen failed".into());
         }
@@ -209,6 +212,7 @@ fn check_page_tail(
             }
             let mut effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
             let keys = if origin == Some(0) { 1 } else { 9 };
+            // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
             unsafe {
                 target
                     .DragEnter(data, MODIFIERKEYS_FLAGS(keys), point, &mut effect)
@@ -255,6 +259,7 @@ pub(crate) fn refresh(ui: &App, c: &Rc<RefCell<Controller>>, root: &Path) -> Res
     .into();
     let source = root.join("dnd-probe/search-refresh.txt");
     std::fs::write(&source, b"preserve search").map_err(|e| e.to_string())?;
+    // SAFETY: The Shell item array is created on this STA and stays alive through binding.
     let data: IDataObject = unsafe {
         shell::item_array(&[std::fs::canonicalize(&source).map_err(|e| e.to_string())?])?
             .BindToHandler(None, &BHID_DataObject)
@@ -263,6 +268,7 @@ pub(crate) fn refresh(ui: &App, c: &Rc<RefCell<Controller>>, root: &Path) -> Res
     // Search results reject a drop; this must not schedule any listing work.
     let rejected = drop_point(ui, hwnd, 0, true)?;
     let mut effect = DROPEFFECT_COPY;
+    // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
     unsafe {
         target
             .DragEnter(&data, MODIFIERKEYS_FLAGS(9), rejected, &mut effect)
@@ -280,6 +286,7 @@ pub(crate) fn refresh(ui: &App, c: &Rc<RefCell<Controller>>, root: &Path) -> Res
         return Err("refresh test escaped its fixture".into());
     }
     effect = DROPEFFECT_COPY;
+    // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
     unsafe {
         target
             .DragEnter(&data, MODIFIERKEYS_FLAGS(9), accepted, &mut effect)
@@ -329,6 +336,7 @@ pub(crate) fn smoke_modal(
 ) -> Result<(), String> {
     use windows::Win32::UI::Shell::BHID_DataObject;
     let data: IDataObject =
+        // SAFETY: The Shell item array is created on this STA and stays alive through binding.
         unsafe { shell::item_array(&[root.join("left")])?.BindToHandler(None, &BHID_DataObject) }
             .map_err(|e| e.to_string())?;
     let result = Rc::new(RefCell::new(None));
@@ -341,6 +349,7 @@ pub(crate) fn smoke_modal(
     .into();
     let mut effect = DROPEFFECT_NONE;
     // Wake OLE's input pump without moving the pointer or injecting system input.
+    // SAFETY: The test passes initialized input records as a slice with the matching ABI.
     unsafe {
         PostThreadMessageW(
             windows::Win32::System::Threading::GetCurrentThreadId(),
@@ -350,6 +359,7 @@ pub(crate) fn smoke_modal(
         )
     }
     .map_err(|e| e.to_string())?;
+    // SAFETY: The test OLE apartment and source interfaces outlive the modal call; effect is writable.
     let status = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
     if status != DRAGDROP_S_CANCEL {
         return Err(format!("modal probe did not cancel: {status:?}"));
@@ -375,6 +385,7 @@ fn smoke_check(
             let before = FRAMES.get();
             // Deliver the same native paint message the OLE loop dispatches. A
             // snapshot alone would mask the missing on-screen rendering regression.
+            // SAFETY: These application message parameters are scalar values and carry no borrowed memory.
             unsafe { SendMessageW(hwnd, REDRAW_MESSAGE, Some(WPARAM(0)), Some(LPARAM(0))) };
             if FRAMES.get() == before {
                 return Err("OLE modal loop did not render the window".into());
@@ -385,6 +396,7 @@ fn smoke_check(
         std::fs::create_dir_all(&source).map_err(|e| e.to_string())?;
         let file = source.join("probe.txt");
         std::fs::write(&file, b"drag probe").map_err(|e| e.to_string())?;
+        // SAFETY: The Shell item array is created on this STA and stays alive through binding.
         let data: IDataObject = unsafe {
             shell::item_array(std::slice::from_ref(&file))?.BindToHandler(None, &BHID_DataObject)
         }
@@ -404,6 +416,7 @@ fn smoke_check(
                         x: (x as f32 * scale) as i32,
                         y: (111.0 * scale) as i32,
                     };
+                    // SAFETY: The coordinate conversion writes only to the live POINT passed by exclusive reference.
                     if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
                         return Err("ClientToScreen failed".into());
                     }
@@ -465,6 +478,7 @@ fn smoke_check(
                     x: (x as f32 * scale) as i32,
                     y: (y as f32 * scale) as i32,
                 };
+                // SAFETY: The coordinate conversion writes only to the live POINT passed by exclusive reference.
                 if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
                     return Err("ClientToScreen failed".into());
                 }
@@ -515,17 +529,20 @@ fn smoke_check(
         }
         let enter = |point: POINTL, expected: DROPEFFECT| -> std::result::Result<(), String> {
             let mut effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+            // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
             unsafe { target.DragEnter(&data, MODIFIERKEYS_FLAGS(9), point, &mut effect) }
                 .map_err(|e| e.to_string())?;
             let highlighted = ui.get_drop_pane();
             if expected != DROPEFFECT_NONE {
                 effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+                // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
                 unsafe { target.DragOver(MODIFIERKEYS_FLAGS(5), point, &mut effect) }
                     .map_err(|e| e.to_string())?;
                 if effect != DROPEFFECT_MOVE {
                     return Err("Shift during drag did not select move".into());
                 }
                 effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+                // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
                 unsafe { target.DragOver(MODIFIERKEYS_FLAGS(9), point, &mut effect) }
                     .map_err(|e| e.to_string())?;
                 if effect != DROPEFFECT_COPY {
@@ -539,6 +556,7 @@ fn smoke_check(
                     x: point.x,
                     y: point.y,
                 };
+                // SAFETY: The coordinate conversion writes only to the live POINT passed by exclusive reference.
                 if !unsafe { ScreenToClient(hwnd, &mut client) }.as_bool() {
                     return Err("ScreenToClient failed".into());
                 }
@@ -561,6 +579,7 @@ fn smoke_check(
                     return Err("drop highlight is not anchored to the row's left edge".into());
                 }
             }
+            // SAFETY: The interface stays on the STA where it was created.
             unsafe { target.DragLeave() }.map_err(|e| e.to_string())?;
             if effect != expected {
                 return Err(format!("drop effect {effect:?}, expected {expected:?}"));
@@ -598,6 +617,7 @@ fn smoke_check(
                 (metadata, 1, both, DROPEFFECT_NONE),
             ] {
                 let mut effect = allowed;
+                // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
                 unsafe { target.DragEnter(&data, MODIFIERKEYS_FLAGS(keys), position, &mut effect) }
                     .map_err(|e| e.to_string())?;
                 if effect != expected {
@@ -608,12 +628,15 @@ fn smoke_check(
                 if expected == DROPEFFECT_MOVE && ui.get_drop_row() < 0 {
                     return Err("same-pane folder move has no highlight".into());
                 }
+                // SAFETY: The interface stays on the STA where it was created.
                 unsafe { target.DragLeave() }.map_err(|e| e.to_string())?;
             }
             c.borrow_mut().config.intra_pane_move = false;
             let mut effect = both;
+            // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
             unsafe { target.DragEnter(&data, MODIFIERKEYS_FLAGS(1), name, &mut effect) }
                 .map_err(|e| e.to_string())?;
+            // SAFETY: The interface stays on the STA where it was created.
             unsafe { target.DragLeave() }.map_err(|e| e.to_string())?;
             if effect != DROPEFFECT_NONE {
                 return Err("disabled same-pane option accepted a move".into());
@@ -630,11 +653,13 @@ fn smoke_check(
         for internal in [false, true] {
             let _origin = internal.then(|| Origin::new(1));
             let mut effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+            // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
             unsafe { target.DragEnter(&data, MODIFIERKEYS_FLAGS(9), left, &mut effect) }
                 .map_err(|e| e.to_string())?;
             let (_, serial) = WHEEL_ROUTE.get().ok_or("wheel capture not installed")?;
             let position = (left.x as u16 as u32) | ((left.y as u16 as u32) << 16);
             let send = |delta: i16, serial: usize| {
+                // SAFETY: These application message parameters are scalar values and carry no borrowed memory.
                 unsafe {
                     SendMessageW(
                         hwnd,
@@ -656,6 +681,7 @@ fn smoke_check(
             present()?;
             // Re-evaluate the row underneath the stationary pointer after paging.
             effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+            // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
             unsafe { target.DragOver(MODIFIERKEYS_FLAGS(9), left, &mut effect) }
                 .map_err(|e| e.to_string())?;
             if ui.get_drop_row() != -1 {
@@ -665,6 +691,7 @@ fn smoke_check(
             if c.borrow().panes[0].model.page_start.get() != start {
                 return Err("drag wheel did not turn page up".into());
             }
+            // SAFETY: The interface stays on the STA where it was created.
             unsafe { target.DragLeave() }.map_err(|e| e.to_string())?;
             if WHEEL_ROUTE.get().is_some() {
                 return Err("wheel capture survived DragLeave".into());
@@ -701,12 +728,14 @@ fn smoke_check(
             std::fs::write(&moved_file, b"move only").map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&moved_folder).map_err(|e| e.to_string())?;
             std::fs::write(moved_folder.join("child.txt"), b"child").map_err(|e| e.to_string())?;
+            // SAFETY: The Shell item array is created on this STA and stays alive through binding.
             let move_data: IDataObject = unsafe {
                 shell::item_array(&[moved_file.clone(), moved_folder.clone()])?
                     .BindToHandler(None, &BHID_DataObject)
             }
             .map_err(|e| e.to_string())?;
             let mut effect = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+            // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
             unsafe {
                 target
                     .DragEnter(&move_data, MODIFIERKEYS_FLAGS(1), point, &mut effect)
@@ -719,6 +748,7 @@ fn smoke_check(
             while (moved_file.exists() || moved_folder.exists())
                 && start.elapsed() < Duration::from_secs(5)
             {
+                // SAFETY: The test runs on the target STA and passes live interface references and an exclusive effect buffer.
                 unsafe {
                     let mut msg = MSG::default();
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {

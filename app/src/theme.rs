@@ -146,7 +146,9 @@ fn enumerate_font_families() -> Vec<String> {
         _: u32,
         list: LPARAM,
     ) -> i32 {
+        // SAFETY: EnumFontFamiliesExW calls synchronously with the original exclusive Vec pointer as its context.
         let list = unsafe { &mut *(list.0 as *mut Vec<String>) };
+        // SAFETY: The enumerator guarantees a readable LOGFONTW prefix while the callback runs.
         let face = unsafe { &(*font).lfFaceName };
         let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
         let name = String::from_utf16_lossy(&face[..len]);
@@ -156,6 +158,7 @@ fn enumerate_font_families() -> Vec<String> {
         1
     }
     let mut list: Vec<String> = Vec::new();
+    // SAFETY: The query and callback context outlive synchronous enumeration; ReleaseDC uses its matching window argument.
     unsafe {
         let dc = GetDC(None);
         let query = LOGFONTW {
