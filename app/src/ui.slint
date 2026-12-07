@@ -1602,10 +1602,24 @@ component SettingsDialog inherits Rectangle {
                                             // pixel size with clean edges, where shapes drawn by the GPU
                                             // renderer look jagged this small. Checked: the CheckBox's accent.
                                             HorizontalLayout {
-                                                spacing: 18px; alignment: start;
-                                                for label[i] in ["標準（推奨）", "拡張", "制限なし（危険）"] : Rectangle {
+                                                spacing: 6px; alignment: start;
+                                                for label[i] in ["標準（推奨）", "拡張", "制限なし（危険）"] : radio := FocusScope {
                                                     height: max(28px, option.preferred-height); width: option.preferred-width;
+                                                    focus-on-click: false;
+                                                    key-pressed(e) => {
+                                                        if !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta && (e.text == Key.Return || e.text == " ") {
+                                                            root.agent-access = i;
+                                                            return accept;
+                                                        }
+                                                        return reject;
+                                                    }
+                                                    Rectangle {
+                                                        border-radius: 3px;
+                                                        border-width: radio.has-focus ? 1px : 0px;
+                                                        border-color: Theme.border-active;
+                                                    }
                                                     option := HorizontalLayout {
+                                                        padding-left: 6px; padding-right: 6px;
                                                         spacing: 8px;
                                                         Image {
                                                             width: 18px; height: 18px; y: (parent.height - 18px) / 2;
@@ -1614,7 +1628,7 @@ component SettingsDialog inherits Rectangle {
                                                         }
                                                         Text { text: label; color: i == 2 ? Theme.error : Theme.text; vertical-alignment: center; }
                                                     }
-                                                    choice := TouchArea { clicked => { root.agent-access = i; } }
+                                                    choice := TouchArea { clicked => { radio.focus(); root.agent-access = i; } }
                                                 }
                                             }
                                         }

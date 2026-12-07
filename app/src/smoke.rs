@@ -1843,6 +1843,35 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     // Through the window: the key reaches the panel's input, which has the focus.
                     window_ctrl_key(&ui, "i");
                     expect(!ui.get_agent_open(), "Ctrl+I in the panel closes it")?;
+                    ui.invoke_open_settings();
+                    ui.set_settings_tab(4);
+                    ui.set_settings_agent_access(0);
+                    ui.invoke_focus_settings();
+                    {
+                        use slint::platform::{Key, WindowEvent};
+                        let press = |text: slint::SharedString| {
+                            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+                        };
+                        // CLI selector, CLI path, then the standard and extended radio options.
+                        for _ in 0..4 {
+                            press(Key::Tab.into());
+                        }
+                        expect(ui.get_settings_agent_access() == 0, "tabbing does not select a permission mode")?;
+                        press(" ".into());
+                        expect(ui.get_settings_agent_access() == 1, "Tab and Space select extended permissions")?;
+                        press(Key::Tab.into());
+                        expect(ui.get_settings_agent_access() == 1, "tabbing to unrestricted keeps extended permissions")?;
+                        press(Key::Return.into());
+                        expect(ui.get_settings_agent_access() == 2, "Tab and Enter select unrestricted permissions")?;
+                        press(Key::Backtab.into());
+                        press(Key::Backtab.into());
+                        press(" ".into());
+                        expect(ui.get_settings_agent_access() == 0, "reverse Tab reaches standard permissions")?;
+                    }
+                    ui.invoke_settings_done(false);
+                    ui.set_settings_tab(0);
+                    s.pass("agent permission modes support Tab, reverse Tab, Space and Enter");
                     // 使用しない: Ctrl+I, the menu and the history line open nothing, and it is saved.
                     ui.invoke_open_settings();
                     ui.set_settings_agent_cli(1);
