@@ -219,6 +219,14 @@ fn window_ctrl_key(ui: &App, letter: &str) {
         text: Key::Control.into(),
     });
 }
+fn window_key(ui: &App, text: impl Into<slint::SharedString>) {
+    use slint::platform::WindowEvent;
+    let text = text.into();
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
 fn expect(ok: bool, what: &str) -> Result<(), String> {
     if ok { Ok(()) } else { Err(what.into()) }
 }
@@ -750,23 +758,18 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     ui.invoke_open_settings();
                     expect(ui.get_settings_open(), "settings dialog opens")?;
                     {
-                        use slint::platform::{Key, WindowEvent};
-                        let press = |key: Key| {
-                            let text: slint::SharedString = key.into();
-                            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-                            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
-                        };
+                        use slint::platform::Key;
                         let active = ui.get_active_pane();
                         let cursor = c.borrow().cursor_row(active as usize);
                         // A listing can ask to restore pane focus while settings are open.
                         ui.invoke_focus_pane(active);
-                        press(Key::Escape);
+                        window_key(&ui, Key::Escape);
                         expect(!ui.get_settings_open(), "settings retain Escape after a pane focus request")?;
                         ui.invoke_open_settings();
                         for tab in [Key::Tab, Key::Backtab] {
                             for _ in 0..12 {
-                                press(tab);
-                                press(Key::DownArrow);
+                                window_key(&ui, tab);
+                                window_key(&ui, Key::DownArrow);
                             }
                         }
                         expect(ui.get_active_pane() == active && ui.get_settings_open(), "Tab stays in settings")?;
@@ -776,7 +779,10 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(row.value.ends_with("Folder A") && row.label == "デスクトップ", "configured desktop shown")?;
                     expect(!ui.get_settings_places().row_data(1).unwrap().fallback.is_empty(), "default shown for unset place")?;
                     ui.invoke_setting_edited(2, r"X:\写真".into());
-                    ui.invoke_settings_done(true);
+                    ui.invoke_focus_settings();
+                    window_key(&ui, slint::platform::Key::Backtab);
+                    window_key(&ui, slint::platform::Key::Backtab);
+                    window_key(&ui, slint::platform::Key::Return);
                     expect(!ui.get_settings_open(), "settings dialog closes on save")?;
                     ui.set_split(0.3);
                     ui.set_col_a(0.2);
@@ -1844,32 +1850,34 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     window_ctrl_key(&ui, "i");
                     expect(!ui.get_agent_open(), "Ctrl+I in the panel closes it")?;
                     ui.invoke_open_settings();
-                    ui.set_settings_tab(4);
                     ui.set_settings_agent_access(0);
-                    ui.invoke_focus_settings();
                     {
-                        use slint::platform::{Key, WindowEvent};
-                        let press = |text: slint::SharedString| {
-                            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-                            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
-                        };
+                        use slint::platform::Key;
+                        for _ in 0..5 {
+                            window_key(&ui, Key::Tab);
+                        }
+                        window_key(&ui, Key::Return);
+                        expect(ui.get_settings_tab() == 4, "Tab and Enter open the agent settings page")?;
                         // CLI selector, CLI path, then the standard and extended radio options.
                         for _ in 0..4 {
-                            press(Key::Tab.into());
+                            window_key(&ui, Key::Tab);
                         }
                         expect(ui.get_settings_agent_access() == 0, "tabbing does not select a permission mode")?;
-                        press(" ".into());
+                        window_key(&ui, " ");
                         expect(ui.get_settings_agent_access() == 1, "Tab and Space select extended permissions")?;
-                        press(Key::Tab.into());
+                        window_key(&ui, Key::Tab);
                         expect(ui.get_settings_agent_access() == 1, "tabbing to unrestricted keeps extended permissions")?;
-                        press(Key::Return.into());
+                        window_key(&ui, Key::Return);
                         expect(ui.get_settings_agent_access() == 2, "Tab and Enter select unrestricted permissions")?;
-                        press(Key::Backtab.into());
-                        press(Key::Backtab.into());
-                        press(" ".into());
+                        window_key(&ui, Key::Backtab);
+                        window_key(&ui, Key::Backtab);
+                        window_key(&ui, " ");
                         expect(ui.get_settings_agent_access() == 0, "reverse Tab reaches standard permissions")?;
                     }
-                    ui.invoke_settings_done(false);
+                    ui.invoke_focus_settings();
+                    window_key(&ui, slint::platform::Key::Backtab);
+                    window_key(&ui, " ");
+                    expect(!ui.get_settings_open(), "reverse Tab and Space activate settings Cancel")?;
                     ui.set_settings_tab(0);
                     s.pass("agent permission modes support Tab, reverse Tab, Space and Enter");
                     // 使用しない: Ctrl+I, the menu and the history line open nothing, and it is saved.
