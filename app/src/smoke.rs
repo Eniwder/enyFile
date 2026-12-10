@@ -3619,7 +3619,119 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     check_search_exit(&ui, &mut c.borrow_mut(), root.join("refresh-left"))?;
                     s.pass("search exit preserves stopped results and restrictions across failed navigation, timeouts, stale replies and retries");
                 }
-                244 => {
+                244..=279 => {
+                    if !idle(&c) { return Ok(false); }
+                    let case = (s.step - 244) / 4;
+                    let phase = (s.step - 244) % 4;
+                    let (old, requested, name, create) = [
+                        ("", "*.txt", "result.txt", false),
+                        ("*.txt", "keep*", "result.txt", false),
+                        ("*.txt", "", "result.bin", false),
+                        ("", "*.txt", "result.txt", true),
+                        ("*.txt", "keep*", "result.txt", false),
+                        ("*.txt", "", "result.bin", true),
+                        ("", "*.txt", "result.bin", false),
+                        ("*.txt", "keep*", "result.txt", false),
+                        ("", "", "result.bin", true),
+                    ][case];
+                    let dir = root.join(format!("naming-filter-{case}"));
+                    let other = root.join("refresh-left");
+                    let mut c = c.borrow_mut();
+                    match phase {
+                        0 => {
+                            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                            for item in ["keep.txt", "other.bin", "before.txt"] {
+                                std::fs::write(dir.join(item), "").map_err(|e| e.to_string())?;
+                            }
+                            c.navigate(0, dir, Mode::New(None));
+                        }
+                        1 => c.set_filter(0, old),
+                        2 => {
+                            let before = c.data(0);
+                            let dir = before.dir.clone();
+                            c.panes[0].watch = None;
+                            c.set_filter(0, requested);
+                            if case == 0 {
+                                c.sort(0, 1);
+                            }
+                            let prior = c.panes[0].generation;
+                            let kind = if create {
+                                NameKind::NewFile
+                            } else {
+                                NameKind::Rename(dir.join("before.txt"))
+                            };
+                            let (result, changes) = run_naming(kind, &dir, name);
+                            expect(result.is_ok(), "the fixture rename or creation succeeds")?;
+                            c.operations += 1;
+                            c.handle(Reply::name(0, dir, None, changes, result));
+                            let reload = c.panes[0].generation;
+                            expect(
+                                matches!(c.panes[0].pending, Some(Mode::Made(_)))
+                                    && Arc::ptr_eq(&c.data(0), &before)
+                                    && ui.get_p0_info().filter == old,
+                                "the operation reload leaves the last committed rows and filter visible",
+                            )?;
+                            match case {
+                                4 | 5 => {
+                                    if case == 4 {
+                                        c.complete(0, reload, Err("forced naming reload error".into()));
+                                    } else {
+                                        c.panes[0].listing_progress = Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
+                                        c.listing_timed_out(0, reload);
+                                    }
+                                    expect(
+                                        Arc::ptr_eq(&c.data(0), &before)
+                                            && ui.get_p0_info().filter == old
+                                            && ui.get_message_error()
+                                            && ui.get_message().contains("フィルター"),
+                                        "a failed or timed-out naming reload retains the committed rows and filter",
+                                    )?;
+                                }
+                                6 => c.set_filter(0, "keep*"),
+                                7 => c.navigate(0, other, Mode::New(None)),
+                                _ => {}
+                            }
+                            if case != 8 {
+                                let newest = c.panes[0].generation;
+                                c.complete(0, prior, Ok(before.clone()));
+                                if matches!(case, 4 | 5 | 7) {
+                                    c.complete(0, reload, Ok(before.clone()));
+                                }
+                                expect(
+                                    c.panes[0].generation == newest && Arc::ptr_eq(&c.data(0), &before),
+                                    "obsolete read replies cannot change the rows, filter or pending request",
+                                )?;
+                            }
+                        }
+                        _ => {
+                            if matches!(case, 4 | 5) {
+                                expect(ui.get_p0_info().filter == old, "the applied filter survives failure")?;
+                            } else if case == 7 {
+                                expect(c.data(0).dir.ends_with("refresh-left") && ui.get_p0_info().filter.is_empty(), "moving away discards the old pending filter")?;
+                            } else {
+                                let expected = if case == 6 { "keep*" } else { requested };
+                                let pattern = listing::Pattern::new(expected);
+                                let data = c.data(0);
+                                let all = data.unfiltered.as_deref().unwrap_or(&data.rows);
+                                let visible = all.iter().find(|row| row.name == name)
+                                    .is_some_and(|row| pattern.as_ref().is_none_or(|p| p.matches_entry(row)));
+                                expect(
+                                    ui.get_p0_info().filter == expected
+                                        && all.iter().any(|row| row.name == name)
+                                        && data.rows.iter().map(|row| &row.path).eq(all.iter()
+                                            .filter(|row| pattern.as_ref().is_none_or(|p| p.matches_entry(row)))
+                                            .map(|row| &row.path))
+                                        && c.selected_paths(0).iter().any(|p| p.ends_with(name)) == visible,
+                                    "the latest filter commits with the rows and selects the result only when visible",
+                                )?;
+                            }
+                            if case == 8 {
+                                s.pass("naming reloads preserve pending filter additions, changes and removals, sort and selection, failures and newer requests");
+                            }
+                        }
+                    }
+                }
+                280 => {
                     if !idle(&c) { return Ok(false); }
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;

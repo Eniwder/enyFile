@@ -70,6 +70,16 @@ enum Mode {
     /// Back from search results to the folder as it was.
     Return(Saved, Option<Special>),
 }
+
+impl Mode {
+    fn opens_folder(&self) -> bool {
+        matches!(
+            self,
+            Self::New(_) | Self::Back | Self::Forward | Self::Return(..)
+        )
+    }
+}
+
 type Filter = (String, listing::Pattern);
 
 #[derive(Clone)]
@@ -1119,10 +1129,7 @@ impl Controller {
         if pane.pending_path != path {
             pane.stale = false;
         }
-        if matches!(
-            mode,
-            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(..)
-        ) {
+        if mode.opens_folder() {
             pane.navigation += 1;
         }
         pane.fallback = None;
@@ -1147,6 +1154,19 @@ impl Controller {
     ) {
         let automatic = source.is_none() && matches!(mode, Mode::Automatic);
         let show_hidden = self.config.show_hidden[p];
+        let pane = &self.panes[p];
+        let filter_change = filter_change.or_else(|| {
+            if pane.pending_path == path && self.keeps_listing_filter(p, &mode) {
+                match &pane.pending_filter {
+                    Some(FilterChange::Queued(desired) | FilterChange::Applying(desired)) => {
+                        Some(desired.clone())
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            }
+        });
         let filter = match &filter_change {
             Some(desired) => desired.as_ref().map(|(_, pattern)| pattern),
             None => self.listing_filter(p, &mode),
@@ -1173,13 +1193,12 @@ impl Controller {
         self.busy(p, true);
         self.arm_listing_timeout(p, LISTING_TIMEOUT);
     }
+    fn keeps_listing_filter(&self, p: usize, mode: &Mode) -> bool {
+        self.compare_side(p).is_none() && !mode.opens_folder()
+    }
+
     fn listing_filter(&self, p: usize, mode: &Mode) -> Option<&listing::Pattern> {
-        if self.compare_side(p).is_some()
-            || matches!(
-                mode,
-                Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(..)
-            )
-        {
+        if !self.keeps_listing_filter(p, mode) {
             return None;
         }
         self.panes[p].filter.as_ref().map(|(_, filter)| filter)
@@ -1296,13 +1315,7 @@ impl Controller {
     }
     /// Sorts and filters the entries already in memory again (no disk read).
     fn rearrange(&mut self, p: usize) {
-        let change = match &self.panes[p].pending_filter {
-            Some(FilterChange::Applying(desired)) if self.compare_side(p).is_none() => {
-                Some(desired.clone())
-            }
-            _ => None,
-        };
-        self.rearrange_with_filter(p, change);
+        self.rearrange_with_filter(p, None);
     }
     fn rearrange_with_filter(&mut self, p: usize, change: Option<Option<Filter>>) {
         let source = self.data(p);
@@ -1662,10 +1675,7 @@ impl Controller {
             Some(FilterChange::Applying(desired)) => Some(desired),
             _ => None,
         };
-        let focus_list = matches!(
-            &mode,
-            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(..)
-        );
+        let focus_list = mode.opens_folder();
         if let Ok(data) = &result {
             let queued = match &filter_change {
                 Some(FilterChange::Queued(desired))
