@@ -308,6 +308,7 @@ impl Controller {
         for p in panes {
             if (self.panes[p].column, self.panes[p].descending) != (0, false)
                 || self.panes[p].filter.is_some()
+                || self.panes[p].pending_filter.is_some()
             {
                 self.panes[p].column = 0;
                 self.panes[p].descending = false;

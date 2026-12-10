@@ -2005,6 +2005,7 @@ export component App inherits Window {
     callback find-done(bool, string);
     callback find-next(bool);
     public function focus-find() { if root.dialog-open { return; } find-keys.empty-backspaces = 0; find-edit.text = root.find-text; find-edit.focus(); find-edit.select-all(); }
+    public function reset-find-input() { find-keys.empty-backspaces = 0; find-edit.text = root.find-text; find-edit.select-all(); }
     // Menu bar menu shown: -1 none, 0 ファイル, 1 編集, 2 表示, 3 ツール.
     out property <int> open-menu: -1;
     // A shown menu makes the window a little more opaque (Rust sets the window opacity).
@@ -2486,10 +2487,12 @@ export component App inherits Window {
                 }
             }
             Text {
-                text: root.find-mode == 2 ? "Enter: 適用（空で解除）  Esc: キャンセル"
+                text: root.find-mode == 2 && root.message-error ? root.message
+                    : root.find-mode == 2 ? "Enter: 適用（空で解除）  Esc: キャンセル"
                     : root.find-mode == 3 ? "入力で絞り込み  Enter: 確定  Esc: やめて元のフォルダへ"
                     : "Ctrl+G: 次へ  Ctrl+Shift+G: 前へ  Enter / Esc: 終了";
-                color: Theme.dim; overflow: elide; vertical-alignment: center; horizontal-stretch: 1;
+                color: root.find-mode == 2 && root.message-error ? Theme.error : Theme.dim;
+                overflow: elide; vertical-alignment: center; horizontal-stretch: 1;
             }
         }
     }

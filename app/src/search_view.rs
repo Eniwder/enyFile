@@ -1,5 +1,6 @@
 use super::{
-    CONTROLLER, ChangedFolders, Controller, Mode, Reply, Saved, finder, listing, post, shell,
+    CONTROLLER, ChangedFolders, Controller, FilterChange, Mode, Reply, Saved, finder, listing,
+    post, shell,
 };
 use crate::listing::{Entry, Selection};
 use crate::rows::{Snapshot, Special};
@@ -164,7 +165,6 @@ impl Controller {
             // Esc (or erasing past the start) puts back the filter the bar opened with.
             if ok {
                 self.apply_filter(finding.pane, text);
-                self.filter_message(finding.pane, finding.filter.is_some());
             } else {
                 self.apply_filter(finding.pane, finding.filter.as_deref().unwrap_or(""));
             }
@@ -250,37 +250,50 @@ impl Controller {
         self.repaint(p);
         true
     }
-    /// Sets or clears (empty text) the filter of pane `p` and says so.
+    /// Requests a new filter for pane `p` (empty text clears it).
     pub(super) fn set_filter(&mut self, p: usize, text: &str) {
-        let had = self.panes[p].filter.is_some();
         self.apply_filter(p, text);
-        self.filter_message(p, had);
     }
-    fn filter_message(&self, p: usize, had: bool) {
+    pub(super) fn filter_message(&self, p: usize, had: bool) {
         match &self.panes[p].filter {
             Some((text, _)) => self.message(format!("フィルター: {text}（Esc で解除）")),
             None if had => self.message("フィルターを解除しました"),
             None => {}
         }
     }
-    /// Sets the filter of pane `p` without a message; the same text again keeps the rows.
+    pub(super) fn restore_filter_input(&self, p: usize) {
+        if self
+            .finding
+            .as_ref()
+            .is_some_and(|f| f.pane == p && f.mode == 2)
+            && let Some(ui) = self.ui.upgrade()
+        {
+            let text = self.panes[p].filter.as_ref().map_or("", |(text, _)| text);
+            ui.set_find_text(text.into());
+            ui.invoke_reset_find_input();
+        }
+    }
+
+    /// The pending request owns the new filter until its listing is ready.
     fn apply_filter(&mut self, p: usize, text: &str) {
         if self.compare_side(p).is_some() {
             return;
         }
         let filter = listing::Pattern::new(text).map(|f| (text.trim().to_string(), f));
-        if filter.as_ref().map(|(text, _)| text)
-            == self.panes[p].filter.as_ref().map(|(text, _)| text)
-        {
+        let pane = &mut self.panes[p];
+        let requested = match &pane.pending_filter {
+            Some(FilterChange::Queued(filter) | FilterChange::Applying(filter)) => filter,
+            None => &pane.filter,
+        };
+        if *requested == filter {
             return;
         }
-        self.panes[p].filter = filter;
-        match &self.panes[p].pending {
-            // A folder is loading: re-read it with the new filter once it is in.
-            Some(mode) if !matches!(mode, Mode::Sort) => self.panes[p].stale = true,
-            _ => self.rearrange(p),
+        match &pane.pending {
+            Some(mode) if !matches!(mode, Mode::Sort) => {
+                pane.pending_filter = Some(FilterChange::Queued(filter));
+            }
+            _ => self.rearrange_with_filter(p, Some(filter)),
         }
-        self.repaint(p);
     }
     /// The walk below the folder shown (or below the root of the results), started when the
     /// search bar opens and reused for every query until `fresh` asks to read the disk again.

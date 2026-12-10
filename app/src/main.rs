@@ -70,6 +70,16 @@ enum Mode {
     /// Back from search results to the folder as it was.
     Return(Saved),
 }
+type Filter = (String, listing::Pattern);
+
+#[derive(Clone)]
+enum FilterChange {
+    /// Apply after the current disk read supplies an in-memory listing.
+    Queued(Option<Filter>),
+    /// The current job is building the listing for this condition.
+    Applying(Option<Filter>),
+}
+
 struct Job {
     progress: Arc<Mutex<Instant>>,
     generation: u64,
@@ -494,7 +504,8 @@ struct Pane {
     fallback: Option<PathBuf>,
     typed: Instant,
     /// Ctrl+Shift+F: the text and its pattern. Cleared when another folder opens.
-    filter: Option<(String, listing::Pattern)>,
+    filter: Option<Filter>,
+    pending_filter: Option<FilterChange>,
     /// Ctrl+Alt+Shift+F: the walk of the tree, kept while the search bar or results are open.
     finder: Option<Session>,
     search_workers: search_view::SearchWorkers,
@@ -506,6 +517,7 @@ struct Pane {
 impl Pane {
     fn invalidate_listing(&mut self) {
         self.generation += 1;
+        self.pending_filter = None;
         self.worker.request_icons(self.generation, Vec::new());
     }
 }
@@ -723,6 +735,7 @@ impl Controller {
             return;
         }
         let comparing = matches!(pane.pending, Some(Mode::CompareRefresh));
+        let filter_failed = pane.pending_filter.is_some();
         // Invalidate late replies; keep the last successful listing and its history.
         pane.invalidate_listing();
         pane.pending = None;
@@ -739,12 +752,17 @@ impl Controller {
         }
         self.paint(p);
         self.flush_found(p, false);
+        if filter_failed {
+            self.restore_filter_input(p);
+        }
         recovery::record(format!(
             "listing timeout: pane={}, generation={generation}, worker_slot_available={can_retry}, last_folder={}",
             p + 1,
             shown(&self.data(p).dir)
         ));
-        self.fail(if can_retry {
+        self.fail(if filter_failed {
+            "時間切れのためフィルターを適用できませんでした。条件を入力し直してください"
+        } else if can_retry {
             "フォルダの応答がありません。接続を確認して F5 で再試行するか、別のフォルダを開いてください"
         } else {
             "フォルダの応答がなく、予備の読み込み枠も使用中です。接続が戻ってから F5 で再試行してください"
@@ -1122,12 +1140,27 @@ impl Controller {
         source: Option<Arc<Snapshot>>,
         mode: Mode,
     ) {
+        self.submit_listing_with_filter(p, path, source, mode, None);
+    }
+    fn submit_listing_with_filter(
+        &mut self,
+        p: usize,
+        path: PathBuf,
+        source: Option<Arc<Snapshot>>,
+        mode: Mode,
+        filter_change: Option<Option<Filter>>,
+    ) {
         let automatic = source.is_none() && matches!(mode, Mode::Automatic);
         let show_hidden = self.config.show_hidden[p];
-        let filter = self.listing_filter(p, &mode).cloned();
+        let filter = match &filter_change {
+            Some(desired) => desired.as_ref().map(|(_, pattern)| pattern),
+            None => self.listing_filter(p, &mode),
+        }
+        .cloned();
         let pane = &mut self.panes[p];
         pane.generation += 1;
         pane.pending = Some(mode);
+        pane.pending_filter = filter_change.map(FilterChange::Applying);
         pane.pending_path.clone_from(&path);
         pane.pending_order = (pane.column, pane.descending);
         pane.listing_progress = Arc::new(Mutex::new(Instant::now()));
@@ -1268,8 +1301,17 @@ impl Controller {
     }
     /// Sorts and filters the entries already in memory again (no disk read).
     fn rearrange(&mut self, p: usize) {
+        let change = match &self.panes[p].pending_filter {
+            Some(FilterChange::Applying(desired)) if self.compare_side(p).is_none() => {
+                Some(desired.clone())
+            }
+            _ => None,
+        };
+        self.rearrange_with_filter(p, change);
+    }
+    fn rearrange_with_filter(&mut self, p: usize, change: Option<Option<Filter>>) {
         let source = self.data(p);
-        self.submit_listing(p, source.dir.clone(), Some(source), Mode::Sort);
+        self.submit_listing_with_filter(p, source.dir.clone(), Some(source), Mode::Sort, change);
     }
     /// Breadcrumb click: open that ancestor with the folder we came from focused.
     fn crumb(&mut self, p: usize, i: usize) {
@@ -1515,13 +1557,19 @@ impl Controller {
                     return;
                 }
                 let pane = &mut self.panes[p];
+                let filter_failed = pane.pending_filter.take().is_some();
                 pane.pending = None;
                 pane.stale = false;
                 pane.deadline.stop();
                 pane.watch = None;
                 pane.wsl_paused = true;
                 self.busy(p, false);
-                self.message(reason);
+                if filter_failed {
+                    self.restore_filter_input(p);
+                    self.fail(format!("フィルターを適用できません: {reason}"));
+                } else {
+                    self.message(reason);
+                }
             }
             Reply::Resumed => self.resumed(),
             Reply::RecoverRendering(reason) => {
@@ -1606,25 +1654,51 @@ impl Controller {
             return;
         }
         let mode = self.panes[p].pending.take().unwrap_or(Mode::Refresh);
+        let filter_change = self.panes[p].pending_filter.take();
         let pane = &self.panes[p];
-        if let Ok(data) = &result
-            && (pane.pending_order != (pane.column, pane.descending)
-                || (self.listing_filter(p, &mode).is_some() && data.unfiltered.is_none()))
-        {
-            // A comparison may have ended while this listing was in flight.
-            // Apply the restored sort and filter while keeping the original action.
-            self.submit_listing(p, data.dir.clone(), Some(data.clone()), mode);
-            return;
-        }
-        let reloaded = !matches!(&mode, Mode::Sort);
+        let applying = match &filter_change {
+            Some(FilterChange::Applying(desired)) => Some(desired),
+            _ => None,
+        };
         let focus_list = matches!(
             &mode,
             Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_)
         );
+        if let Ok(data) = &result {
+            let queued = match &filter_change {
+                Some(FilterChange::Queued(desired))
+                    if !focus_list && self.compare_side(p).is_none() =>
+                {
+                    Some(desired)
+                }
+                _ => None,
+            };
+            let change = queued.or(applying);
+            if queued.is_some()
+                || pane.pending_order != (pane.column, pane.descending)
+                || (applying.is_none()
+                    && self.listing_filter(p, &mode).is_some()
+                    && data.unfiltered.is_none())
+            {
+                // Apply a queued filter or an order restored after comparison to this read.
+                self.submit_listing_with_filter(
+                    p,
+                    data.dir.clone(),
+                    Some(data.clone()),
+                    mode,
+                    change.cloned(),
+                );
+                return;
+            }
+        }
+        let reloaded = !matches!(&mode, Mode::Sort);
         self.busy(p, false);
         let data = match result {
             Ok(data) => data,
             Err(e) => {
+                if filter_change.is_some() {
+                    self.restore_filter_input(p);
+                }
                 // A remembered folder that is gone: the drive's root instead.
                 if let Some(root) = self.panes[p].fallback.take() {
                     self.navigate(p, root, Mode::New(None));
@@ -1633,7 +1707,11 @@ impl Controller {
                 self.resume_compare_alignment(p);
                 self.paint(p);
                 self.flush_found(p, false);
-                self.fail(format!("フォルダを開けません: {e}"));
+                if filter_change.is_some() {
+                    self.fail(format!("フィルターを適用できません: {e}"));
+                } else {
+                    self.fail(format!("フォルダを開けません: {e}"));
+                }
                 return;
             }
         };
@@ -1647,6 +1725,10 @@ impl Controller {
         if focus_list {
             // The job for an opened folder ran without the filter.
             self.panes[p].filter = None;
+        } else if let Some(desired) = applying {
+            let had = self.panes[p].filter.is_some();
+            self.panes[p].filter.clone_from(desired);
+            self.filter_message(p, had);
         }
         let old = self.saved(p);
         let changed = old.path != data.dir;
@@ -3484,6 +3566,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fallback: None,
         typed: Instant::now(),
         filter: None,
+        pending_filter: None,
         finder: None,
         search_workers: Default::default(),
         found: None,

@@ -143,6 +143,113 @@ fn pane_search_answered(c: &Controller, p: usize, text: &str) -> bool {
                 && !f.replace
         })
 }
+
+fn check_search_filters(ui: &App, c: &mut Controller) -> Result<(), String> {
+    let source = c.data(0);
+    let row = |name: &str| source.rows.iter().find(|e| e.name == name).unwrap().clone();
+    let finish = |c: &mut Controller, filter: &str| {
+        let data = c.data(0);
+        let mut rows = data.unfiltered.as_deref().unwrap_or(&data.rows).clone();
+        listing::sort(&mut rows, c.panes[0].column, c.panes[0].descending);
+        let snapshot = Snapshot::with_filter(
+            data.dir.clone(),
+            rows,
+            data.volume.clone(),
+            listing::Pattern::new(filter).as_ref(),
+        );
+        c.complete(0, c.panes[0].generation, Ok(Arc::new(snapshot)));
+    };
+    let applied = |c: &Controller, filter: &str, unfiltered: usize| -> Result<(), String> {
+        let data = c.data(0);
+        let pattern = listing::Pattern::new(filter);
+        let all = data.unfiltered.as_deref().unwrap_or(&data.rows);
+        expect(
+            ui.get_p0_info().filter == filter && all.len() == unfiltered,
+            "applied filter and complete search data are reported",
+        )?;
+        expect(
+            data.rows.iter().map(|e| &e.path).eq(all
+                .iter()
+                .filter(|e| pattern.as_ref().is_none_or(|p| p.matches_entry(e)))
+                .map(|e| &e.path)),
+            "existing and appended rows use the same filter",
+        )
+    };
+    for (old, new) in [("", "*.txt"), ("*.txt", "one*"), ("one*", "")] {
+        for failure in [None, Some(false), Some(true)] {
+            c.search_tree(0, &format!("filter-regression-{}", c.searches));
+            let session = c.panes[0].finder.as_ref().unwrap().id;
+            let query = c.panes[0].found.as_ref().unwrap().id;
+            c.finder_event(
+                0,
+                session,
+                finder::Event::Found(query, vec![row("one.txt")], None),
+            );
+            c.set_filter(0, old);
+            if c.panes[0].pending.is_some() {
+                finish(c, old);
+            }
+            let data = c.data(0);
+            c.panes[0]
+                .model
+                .selection
+                .borrow_mut()
+                .select(&data.rows, 0, false, false, true);
+            if failure.is_some() {
+                c.open_find(0, 2);
+                ui.set_find_text(new.into());
+                ui.invoke_reset_find_input();
+                c.find_edited(new);
+            } else {
+                c.set_filter(0, new);
+            }
+            let generation = c.panes[0].generation;
+            c.finder_event(
+                0,
+                session,
+                finder::Event::Found(query, vec![row("two.bin"), row("sample-only.txt")], None),
+            );
+            applied(c, old, 1)?;
+            match failure {
+                None => finish(c, new),
+                Some(timeout) => {
+                    if timeout {
+                        c.panes[0].listing_progress =
+                            Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
+                        c.listing_timed_out(0, generation);
+                    } else {
+                        c.complete(0, generation, Err("forced filter error".into()));
+                    }
+                    expect(
+                        ui.get_message_error()
+                            && ui.get_message().contains("フィルター")
+                            && ui.get_find_text() == old
+                            && c.panes[0].pending.is_none(),
+                        "failed filter reports the error, resets the editor, and leaves no pending request",
+                    )?;
+                    applied(c, old, 3)?;
+                    c.set_filter(0, new);
+                    let retry = c.panes[0].generation;
+                    c.complete(0, generation, Ok(source.clone()));
+                    expect(
+                        c.panes[0].generation == retry && c.panes[0].pending.is_some(),
+                        "old filter replies cannot replace a retry",
+                    )?;
+                    finish(c, new);
+                    c.find_done(true, new);
+                }
+            }
+            applied(c, new, 3)?;
+            expect(
+                c.targets(0) == [row("one.txt").path.as_ref().clone()],
+                "the selected item survives a filter change and retry",
+            )?;
+        }
+    }
+    c.close_found(0);
+    Ok(())
+}
+
 /// Search results of pane 0 as "folder\name", in name order (the pane may sort descending).
 fn found(c: &Rc<RefCell<Controller>>) -> Vec<String> {
     let mut found: Vec<String> = c
@@ -1381,7 +1488,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(names(&c, 0).len() == 16, "sort keeps the filter")?;
                     c.borrow_mut().open_find(0, 2);
                     edit_find(&ui, "file00*");
-                    expect(c.borrow().panes[0].filter.as_ref().is_some_and(|(text, _)| text == "file00*"), "typing changes the filter")?;
+                    expect(matches!(&c.borrow().panes[0].pending_filter, Some(FilterChange::Applying(Some((text, _)))) if text == "file00*"), "typing requests a new filter")?;
                     ui.invoke_find_done(false, "".into());
                     expect(c.borrow().panes[0].filter.as_ref().is_some_and(|(text, _)| text == "*5.txt; file001"), "Esc puts back the previous filter")?;
                     fkey(&ui, 0, slint::platform::Key::Escape);
@@ -3315,9 +3422,14 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.close_found(0);
                     s.pass("link following changes invalidate the index on the next query in both directions");
                 }
-                229..=240 => {
+                229 => {
                     if !idle(&c) { return Ok(false); }
-                    let case = (s.step - 229) / 4;
+                    check_search_filters(&ui, &mut c.borrow_mut())?;
+                    s.pass("search batches keep the applied filter through addition, change, removal, failures, timeouts and retries");
+                }
+                230..=241 => {
+                    if !idle(&c) { return Ok(false); }
+                    let case = (s.step - 230) / 4;
                     let phase = (s.step - 230) % 4;
                     let base = root.join(format!("invalidated-tree-{case}"));
                     let src = base.join("src").join("tree");
@@ -3395,7 +3507,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         }
                     }
                 }
-                241 => {
+                242 => {
                     if !idle(&c) { return Ok(false); }
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
