@@ -3241,6 +3241,61 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     if !idle(&c) { return Ok(false); }
                     expect(names(&c, 0).contains(&"one.txt".into()) && c.borrow().saved(0).current.is_some_and(|p| p.ends_with("one.txt")), "Escape restores the normal rows and saved cursor")?;
                     s.pass("search clears old rows and selection, rejects stale replies, displays results progressively and restores the normal listing on Escape");
+                }
+                227 => {
+                    let mut c = c.borrow_mut();
+                    let row = c.data(0).rows.iter().find(|entry| entry.path.ends_with("one.txt")).unwrap().clone();
+                    let done = || finder::Completion { limited: false, unreadable: 0 };
+                    for (case, finished) in [(0, false), (1, true), (2, true), (3, true)] {
+                        c.search_tree(0, &format!("buffered-{case}"));
+                        let session = c.panes[0].finder.as_ref().unwrap().id;
+                        let query = c.panes[0].found.as_ref().unwrap().id;
+                        c.rearrange(0);
+                        let generation = c.panes[0].generation;
+                        let sorted = c.data(0);
+                        c.finder_event(0, session, finder::Event::Found(query, vec![row.clone()], finished.then(done)));
+                        expect(c.data(0).rows.is_empty(), "the in-flight sort holds the search batch")?;
+                        let expected_generation = match case {
+                            0 | 1 => {
+                                c.panes[0].listing_progress = Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
+                                c.listing_timed_out(0, generation);
+                                expect(ui.get_message_error() && ui.get_message().contains("フォルダの応答"), "the timeout notification survives the flush")?;
+                                generation + 1
+                            }
+                            2 => {
+                                c.complete(0, generation, Err("forced search sort error".into()));
+                                expect(ui.get_message_error() && ui.get_message().contains("forced search sort error"), "the sort error survives the flush")?;
+                                generation
+                            }
+                            _ => {
+                                c.complete(0, generation, Ok(sorted));
+                                expect(matches!(c.panes[0].pending, Some(Mode::Sort)), "success still requests the final sort after search completion")?;
+                                generation + 1
+                            }
+                        };
+                        expect(c.data(0).rows.len() == 1 && c.data(0).rows[0].path == row.path, "settling the sort publishes the buffered search result")?;
+                        let found = c.panes[0].found.as_ref().unwrap();
+                        expect(found.running != finished && found.finished.is_none() && found.backlog.is_empty(), "the batch and optional completion are consumed")?;
+                        expect(c.panes[0].generation == expected_generation && (c.panes[0].pending.is_none() || case == 3), "only success schedules a final sort")?;
+                        if case == 0 {
+                            c.search_tree(0, "superseding-query");
+                            let current_session = c.panes[0].finder.as_ref().unwrap().id;
+                            c.finder_event(0, current_session, finder::Event::Found(query, vec![row.clone()], Some(done())));
+                            expect(c.data(0).rows.is_empty() && c.panes[0].found.as_ref().unwrap().running, "an old completion cannot refill a changed query")?;
+                        }
+                        if case == 3 {
+                            c.close_found(0);
+                            c.finder_event(0, session, finder::Event::Found(query, vec![row.clone()], Some(done())));
+                            let late = c.data(0);
+                            c.complete(0, generation + 1, Ok(late));
+                            expect(c.panes[0].found.is_none() && matches!(c.panes[0].pending, Some(Mode::Return(_))), "late query and sort replies cannot interrupt the return to the folder")?;
+                        }
+                    }
+                    s.pass("search batches survive sort failure and timeouts, while only a successful sort can schedule the final sort");
+                }
+                228 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(names(&c, 0).contains(&"one.txt".into()), "the normal listing is restored after leaving the search with a sort in flight")?;
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

@@ -738,6 +738,7 @@ impl Controller {
             self.resume_compare_alignment(p);
         }
         self.paint(p);
+        self.flush_found(p, false);
         recovery::record(format!(
             "listing timeout: pane={}, generation={generation}, worker_slot_available={can_retry}, last_folder={}",
             p + 1,
@@ -1597,6 +1598,7 @@ impl Controller {
                 }
                 self.resume_compare_alignment(p);
                 self.paint(p);
+                self.flush_found(p, false);
                 self.fail(format!("フォルダを開けません: {e}"));
                 return;
             }
@@ -1658,9 +1660,7 @@ impl Controller {
             self.navigate(p, data.dir.clone(), Mode::Automatic);
         }
         // Results that came in during a sort or filter of the search results.
-        if self.panes[p].found.is_some() {
-            self.flush_found(p);
-        }
+        self.flush_found(p, true);
     }
     fn update_listing_navigation(&self, p: usize, dir: &Path, focus_list: bool) {
         if let Some(ui) = self.ui.upgrade() {

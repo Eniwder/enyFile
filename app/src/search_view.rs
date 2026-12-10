@@ -500,13 +500,15 @@ impl Controller {
             found.running = false;
             found.finished = done;
         }
-        if pane.pending.is_none() {
-            self.flush_found(p);
-        }
+        self.flush_found(p, true);
     }
-    /// Adds the results that came in to the list; once the query is answered, sorts them.
-    pub(super) fn flush_found(&mut self, p: usize) {
+    /// Publish buffered results once no listing request can replace their snapshot.
+    /// After a failed sort, finish the query without immediately submitting another sort.
+    pub(super) fn flush_found(&mut self, p: usize, sort_on_completion: bool) {
         let pane = &mut self.panes[p];
+        if pane.pending.is_some() {
+            return;
+        }
         let Some(found) = pane.found.as_mut() else {
             return;
         };
@@ -585,10 +587,14 @@ impl Controller {
                 } else {
                     self.message(message);
                 }
-                // The final sort; its reply ends the busy state.
-                self.rearrange(p);
+                if sort_on_completion {
+                    // The final sort; its reply ends the busy state.
+                    self.rearrange(p);
+                } else {
+                    self.busy(p, false);
+                }
             }
-            None => self.busy(p, running || self.panes[p].pending.is_some()),
+            None => self.busy(p, running),
         }
         self.repaint(p);
     }
