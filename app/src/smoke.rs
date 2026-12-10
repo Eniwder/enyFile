@@ -132,6 +132,108 @@ fn search_answered(c: &Controller, text: &str) -> bool {
     pane_search_answered(c, 0, text)
 }
 
+fn check_search_exit(ui: &App, c: &mut Controller, other: PathBuf) -> Result<(), String> {
+    let folder = c.data(0);
+    let cursor = folder
+        .rows
+        .iter()
+        .position(|row| row.name == "one.txt")
+        .ok_or("missing one.txt")?;
+    let row = folder.rows[cursor].clone();
+    let mut escape = slint::language::KeyEvent::default();
+    escape.text = slint::platform::Key::Escape.into();
+    let check_stopped = |c: &mut Controller, displayed: &Arc<Snapshot>| {
+        let operations = c.operations;
+        c.paste(0);
+        c.open_name(0, NameKind::NewFile);
+        expect(
+            Arc::ptr_eq(&c.data(0), displayed)
+                && c.targets(0) == [row.path.as_ref().clone()]
+                && c.panes[0]
+                    .found
+                    .as_ref()
+                    .is_some_and(|found| !found.running)
+                && c.panes[0].finder.is_none()
+                && ui.get_p0_info().search == "one.txt"
+                && c.operations == operations
+                && c.naming.is_none(),
+            "stopped search keeps its rows, selection, and operation restrictions",
+        )
+    };
+    for case in 0..3 {
+        c.panes[0].model.special.set(None);
+        c.panes[0]
+            .model
+            .selection
+            .borrow_mut()
+            .select(&folder.rows, cursor, false, false, true);
+        c.search_tree(0, "one.txt");
+        let session = c.panes[0].finder.as_ref().unwrap().id;
+        let query = c.panes[0].found.as_ref().unwrap().id;
+        c.finder_event(
+            0,
+            session,
+            finder::Event::Found(query, vec![row.clone()], None),
+        );
+        c.panes[0]
+            .model
+            .selection
+            .borrow_mut()
+            .select(&c.data(0).rows, 0, false, false, true);
+        let displayed = c.data(0);
+        if case == 2 {
+            c.navigate(0, other.clone(), Mode::New(None));
+        } else {
+            c.key(0, escape.clone());
+        }
+        let generation = c.panes[0].generation;
+        c.finder_event(
+            0,
+            session,
+            finder::Event::Found(query, vec![row.clone()], None),
+        );
+        check_stopped(c, &displayed)?;
+        if case == 1 {
+            c.panes[0].listing_progress = Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
+            c.listing_timed_out(0, generation);
+        } else {
+            c.complete(0, generation, Err("forced folder read error".into()));
+        }
+        expect(
+            ui.get_message_error() && c.panes[0].pending.is_none(),
+            "the folder error settles the request",
+        )?;
+        check_stopped(c, &displayed)?;
+        if case == 2 {
+            c.command(0, 3);
+            c.complete(0, generation, Ok(folder.clone()));
+            expect(
+                c.panes[0]
+                    .finder
+                    .as_ref()
+                    .is_some_and(|finder| finder.id != session)
+                    && c.panes[0].found.as_ref().is_some_and(|found| found.running),
+                "F5 starts a fresh search and the failed navigation cannot replace it",
+            )?;
+        }
+        c.key(0, escape.clone());
+        let retry = c.panes[0].generation;
+        c.complete(0, generation, Ok(folder.clone()));
+        expect(
+            c.panes[0].pending.is_some(),
+            "a stale listing cannot complete a later return",
+        )?;
+        c.complete(0, retry, Ok(folder.clone()));
+        expect(
+            c.panes[0].found.is_none()
+                && ui.get_p0_info().search.is_empty()
+                && c.saved(0).current.as_ref() == Some(&row.path),
+            "a successful Escape restores the ordinary listing and original cursor",
+        )?;
+    }
+    Ok(())
+}
+
 fn pane_search_answered(c: &Controller, p: usize, text: &str) -> bool {
     let pane = &c.panes[p];
     pane.pending.is_none()
@@ -3313,6 +3415,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let data = c.data(0);
                     let index = data.rows.iter().position(|entry| entry.path.ends_with("one.txt")).unwrap();
                     let row = data.rows[index].clone();
+                    c.panes[0].model.special.set(None);
                     c.panes[0].model.selection.borrow_mut().select(&data.rows, index, false, false, true);
                     c.search_tree(0, "one.txt");
                     let session = c.panes[0].finder.as_ref().unwrap().id;
@@ -3342,11 +3445,11 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(c.panes[0].found.as_ref().is_some_and(|found| found.running), "the search is still running before Escape")?;
                     drop(c);
                     fkey(&ui, 0, slint::platform::Key::Escape);
-                    expect(controller.borrow().panes[0].found.is_none(), "Escape closes the search")?;
+                    expect(controller.borrow().panes[0].finder.is_none() && matches!(controller.borrow().panes[0].pending, Some(Mode::Return(..))), "Escape stops the search and requests the ordinary listing")?;
                 }
                 226 => {
                     if !idle(&c) { return Ok(false); }
-                    expect(names(&c, 0).contains(&"one.txt".into()) && c.borrow().saved(0).current.is_some_and(|p| p.ends_with("one.txt")), "Escape restores the normal rows and saved cursor")?;
+                    expect(names(&c, 0).contains(&"one.txt".into()) && c.borrow().panes[0].model.special.get().is_none() && c.borrow().saved(0).current.is_some_and(|p| p.ends_with("one.txt")), "Escape restores the normal rows and saved cursor")?;
                     s.pass("search clears old rows and selection, rejects stale replies, displays results progressively and restores the normal listing on Escape");
                 }
                 227 => {
@@ -3395,7 +3498,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                             c.finder_event(0, session, finder::Event::Found(query, vec![row.clone()], Some(done())));
                             let late = c.data(0);
                             c.complete(0, generation + 1, Ok(late));
-                            expect(c.panes[0].found.is_none() && matches!(c.panes[0].pending, Some(Mode::Return(_))), "late query and sort replies cannot interrupt the return to the folder")?;
+                            expect(c.panes[0].found.is_some() && c.panes[0].finder.is_none() && matches!(c.panes[0].pending, Some(Mode::Return(..))), "late query and sort replies cannot interrupt the return to the folder")?;
                         }
                     }
                     s.pass("search batches survive sort failure and timeouts, while only a successful sort can schedule the final sort");
@@ -3508,6 +3611,15 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     }
                 }
                 242 => {
+                    if !idle(&c) { return Ok(false); }
+                    c.borrow_mut().navigate(0, root.join("duplicates"), Mode::New(None));
+                }
+                243 => {
+                    if !idle(&c) { return Ok(false); }
+                    check_search_exit(&ui, &mut c.borrow_mut(), root.join("refresh-left"))?;
+                    s.pass("search exit preserves stopped results and restrictions across failed navigation, timeouts, stale replies and retries");
+                }
+                244 => {
                     if !idle(&c) { return Ok(false); }
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;

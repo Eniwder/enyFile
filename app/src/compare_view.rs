@@ -110,7 +110,7 @@ impl Controller {
         if panes.iter().any(|&p| {
             matches!(
                 self.panes[p].pending,
-                Some(Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_))
+                Some(Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(..))
             )
         }) {
             self.message("フォルダの読み込み中です");

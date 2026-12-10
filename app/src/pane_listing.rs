@@ -21,6 +21,11 @@ impl Pane {
             _ => None,
         };
         let focus_result = matches!(&mode, Mode::Made(_)) || pasted.is_some();
+        let returning = matches!(&mode, Mode::Return(..));
+        let restored_special = match &mode {
+            Mode::Return(_, special) => *special,
+            _ => self.model.special.get(),
+        };
         // A focus-triggered reload can finish between the two clicks. Keep the
         // existing TouchAreas when each row still represents the same item;
         // resetting the model would discard their press/double-click state.
@@ -75,10 +80,10 @@ impl Pane {
             Some(Special::Parent)
         } else if focus_result {
             None
-        } else if changed {
+        } else if changed && !returning {
             (entered && data.offset() == 1).then_some(Special::Parent)
         } else {
-            self.model.special.get().filter(|s| match s {
+            restored_special.filter(|s| match s {
                 Special::Parent => data.offset() == 1,
                 Special::Drive(i) => *i < drives,
                 Special::Gap(_) => false,
@@ -140,7 +145,7 @@ impl Pane {
                 current: Some(path.clone()),
                 anchor: Some(path),
             }),
-            Mode::Return(saved) => Some(saved),
+            Mode::Return(saved, _) => Some(saved),
             Mode::New(focus) => {
                 if !changed {
                     return Some(old);

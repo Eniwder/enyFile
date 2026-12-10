@@ -52,6 +52,7 @@ pub(super) struct Found {
     pub(super) root: PathBuf,
     /// The folder view to return to.
     saved: Saved,
+    special: Option<Special>,
     /// Results not in the list yet: they wait while a sort or filter job is in flight,
     /// because that job's snapshot would replace them.
     pub(super) backlog: Vec<Entry>,
@@ -382,7 +383,13 @@ impl Controller {
                 if changes.invalidates(&found.root) {
                     self.clear_listing_rows(p);
                 }
-                self.search_tree(p, &text);
+                if self.panes[p]
+                    .pending
+                    .as_ref()
+                    .is_none_or(|mode| matches!(mode, Mode::Sort))
+                {
+                    self.search_tree(p, &text);
+                }
             } else if pane
                 .finder
                 .as_ref()
@@ -481,6 +488,7 @@ impl Controller {
                     text: text.to_string(),
                     root: dir,
                     saved,
+                    special: pane.model.special.get(),
                     backlog: Vec::new(),
                     running: true,
                     finished: None,
@@ -507,24 +515,34 @@ impl Controller {
     }
     /// Leaves the search results for the folder as it was (Esc, "..", Backspace).
     pub(super) fn close_found(&mut self, p: usize) {
-        if let Some(session) = &mut self.panes[p].finder {
-            session.pending_query = None;
+        let Some(found) = &self.panes[p].found else {
+            self.stop_search(p);
+            return;
+        };
+        let (root, saved, special) = (found.root.clone(), found.saved.clone(), found.special);
+        if found.running {
+            self.message("検索を中止しました");
         }
-        // The walk stays while the bar is open: the next keys search it again.
-        if !self
+        self.navigate(p, root, Mode::Return(saved, special));
+    }
+
+    /// Stop accepting search replies while the displayed results await a folder listing.
+    pub(super) fn stop_search(&mut self, p: usize) {
+        if self
             .finding
             .as_ref()
             .is_some_and(|f| f.pane == p && f.mode == 3)
         {
-            self.panes[p].finder = None;
+            self.typing.stop();
         }
-        let Some(found) = self.panes[p].found.take() else {
-            return;
-        };
-        if found.running {
-            self.message("検索を中止しました");
+        let pane = &mut self.panes[p];
+        pane.finder = None;
+        if let Some(found) = &mut pane.found {
+            found.running = false;
+            found.backlog.clear();
+            found.finished = None;
+            found.replace = false;
         }
-        self.navigate(p, found.root, Mode::Return(found.saved));
     }
     fn found(&mut self, p: usize, id: u64, batch: Vec<Entry>, done: Option<finder::Completion>) {
         let pane = &mut self.panes[p];

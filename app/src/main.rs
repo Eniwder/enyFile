@@ -68,7 +68,7 @@ enum Mode {
     /// Refresh after paste and select destinations confirmed by the Shell.
     Pasted(Arc<HashSet<OsString>>),
     /// Back from search results to the folder as it was.
-    Return(Saved),
+    Return(Saved, Option<Special>),
 }
 type Filter = (String, listing::Pattern);
 
@@ -1107,30 +1107,25 @@ impl Controller {
     fn navigate(&mut self, p: usize, path: PathBuf, mode: Mode) {
         if matches!(
             mode,
-            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_) | Mode::Refresh
+            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(..) | Mode::Refresh
         ) {
             self.clear_duplicates(p);
         }
         if self.compare_side(p).is_some() && !matches!(mode, Mode::CompareRefresh) {
             self.cancel_compare_refresh();
         }
+        self.stop_search(p);
         let pane = &mut self.panes[p];
         if pane.pending_path != path {
             pane.stale = false;
         }
         if matches!(
             mode,
-            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_)
+            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(..)
         ) {
             pane.navigation += 1;
         }
         pane.fallback = None;
-        // Any listing ends the search: its results are not a folder that can be re-read.
-        // Back to the searched folder keeps the walk for the search bar still open.
-        pane.found = None;
-        if !matches!(mode, Mode::Return(_)) {
-            pane.finder = None;
-        }
         self.submit_listing(p, path, None, mode);
     }
     fn submit_listing(
@@ -1182,7 +1177,7 @@ impl Controller {
         if self.compare_side(p).is_some()
             || matches!(
                 mode,
-                Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_)
+                Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(..)
             )
         {
             return None;
@@ -1382,7 +1377,12 @@ impl Controller {
                 self.compare_listing_changed(p, false, &empty);
             }
             let pane = &self.panes[p];
-            if pane.found.is_some() {
+            if pane.found.is_some()
+                && pane
+                    .pending
+                    .as_ref()
+                    .is_none_or(|mode| matches!(mode, Mode::Sort))
+            {
                 continue;
             }
             let data = pane.model.data.borrow();
@@ -1653,7 +1653,9 @@ impl Controller {
             self.complete_compare_refresh(p, result);
             return;
         }
-        let mode = self.panes[p].pending.take().unwrap_or(Mode::Refresh);
+        let Some(mode) = self.panes[p].pending.take() else {
+            return;
+        };
         let filter_change = self.panes[p].pending_filter.take();
         let pane = &self.panes[p];
         let applying = match &filter_change {
@@ -1662,7 +1664,7 @@ impl Controller {
         };
         let focus_list = matches!(
             &mode,
-            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(_)
+            Mode::New(_) | Mode::Back | Mode::Forward | Mode::Return(..)
         );
         if let Ok(data) = &result {
             let queued = match &filter_change {
@@ -1731,8 +1733,11 @@ impl Controller {
             self.filter_message(p, had);
         }
         let old = self.saved(p);
+        if reloaded {
+            self.panes[p].found = None;
+        }
         let changed = old.path != data.dir;
-        if changed && self.panes[p].found.is_none() {
+        if changed && reloaded {
             // Shift+letter returns to the folder (and cursor) last shown on that drive.
             if let Some(drive) = drive_of(&old.path) {
                 self.config
