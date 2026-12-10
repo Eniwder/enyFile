@@ -45,7 +45,7 @@ pub(super) struct ResultRows {
 
 pub(super) struct Scan {
     snapshot: Weak<Snapshot>,
-    aligned: Option<rc::Weak<compare::Aligned>>,
+    pairs: Option<rc::Weak<Vec<[Option<usize>; 2]>>>,
     stop: Arc<AtomicBool>,
     exact: bool,
     result: Option<ResultRows>,
@@ -58,9 +58,9 @@ impl Scan {
         aligned: Option<&rc::Rc<compare::Aligned>>,
     ) -> bool {
         self.snapshot.as_ptr() == Arc::as_ptr(data)
-            && match (&self.aligned, aligned) {
+            && match (&self.pairs, aligned) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.as_ptr() == rc::Rc::as_ptr(b),
+                (Some(a), Some(b)) => a.as_ptr() == rc::Rc::as_ptr(&b.pairs),
                 _ => false,
             }
     }
@@ -117,27 +117,26 @@ impl Controller {
         }
         let model = &self.panes[p].model;
         let data = model.data.borrow().clone();
-        let (aligned, visible) =
-            model
-                .compare
-                .borrow()
-                .as_ref()
-                .map_or((None, None), |(a, side)| {
-                    (
-                        Some(rc::Rc::downgrade(a)),
-                        Some(
-                            a.pairs
-                                .iter()
-                                .filter_map(|pair| pair[*side])
-                                .collect::<Vec<_>>(),
-                        ),
-                    )
-                });
+        let (pairs, visible) = model
+            .compare
+            .borrow()
+            .as_ref()
+            .map_or((None, None), |(a, side)| {
+                (
+                    Some(rc::Rc::downgrade(&a.pairs)),
+                    Some(
+                        a.pairs
+                            .iter()
+                            .filter_map(|pair| pair[*side])
+                            .collect::<Vec<_>>(),
+                    ),
+                )
+            });
         let exact = self.config.duplicates_exact;
         let stop = Arc::new(AtomicBool::new(false));
         let scan = Scan {
             snapshot: Arc::downgrade(&data),
-            aligned,
+            pairs,
             stop: stop.clone(),
             exact,
             result: None,
@@ -463,7 +462,7 @@ mod tests {
             );
             let scan = Scan {
                 snapshot: Weak::new(),
-                aligned: None,
+                pairs: None,
                 stop: Arc::new(AtomicBool::new(false)),
                 exact,
                 result: Some(result),

@@ -3831,6 +3831,84 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                 }
                 280 => {
                     if !idle(&c) { return Ok(false); }
+                    let left = root.join("duplicate-compare-left");
+                    let right = root.join("duplicate-compare-right");
+                    for dir in [&left, &right] {
+                        std::fs::create_dir_all(dir.join("a-folder")).map_err(|e| e.to_string())?;
+                    }
+                    for name in ["one.txt", "two.txt"] {
+                        std::fs::write(left.join(name), "duplicate contents").map_err(|e| e.to_string())?;
+                    }
+                    let mut c = c.borrow_mut();
+                    c.navigate(0, left, Mode::New(None));
+                    c.navigate(1, right, Mode::New(None));
+                }
+                281 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    c.active(1);
+                    c.active(0);
+                    c.toggle_compare();
+                }
+                282 | 283 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    let (phase, changed) = if s.step == 282 {
+                        c.toggle_duplicates(0);
+                        ("検査中", true)
+                    } else {
+                        if ui.get_p0_info().duplicates.contains("検査中") { return Ok(false); }
+                        ("1組", false)
+                    };
+                    let snapshot = c.data(0);
+                    let folder = snapshot.rows.iter().find(|row| row.directory).unwrap().path.clone();
+                    c.smoke_folder_result(folder, changed);
+                    let info = ui.get_p0_info();
+                    expect(
+                        Arc::ptr_eq(&snapshot, &c.data(0)) && info.duplicates.contains(phase),
+                        "a folder marker update preserves the running or completed duplicate scan",
+                    )?;
+                    let model = &c.panes[0].model;
+                    let aligned = model.compare.borrow().as_ref().unwrap().0.clone();
+                    let folder_row = model.entry_row(snapshot.rows.iter().position(|row| row.directory).unwrap());
+                    expect((aligned.diffs[folder_row].kind != 0) == changed, "the folder marker changed independently")?;
+                    if s.step == 283 {
+                        for (i, entry) in snapshot.rows.iter().enumerate() {
+                            let row = model.row_at(model.entry_row(i)).unwrap();
+                            expect(
+                                row.duplicate_mark == if entry.directory { "" } else { "1" },
+                                "duplicate marks stay attached to their original file rows",
+                            )?;
+                        }
+                        c.toggle_compare();
+                        expect(
+                            c.data(0).rows.iter().all(|row| !row.directory)
+                                && ui.get_p0_info().duplicates.is_empty(),
+                            "difference-only mode drops duplicate marks when it removes rows",
+                        )?;
+                    }
+                }
+                284 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    if c.duplicate_workers[0].as_ref().is_some_and(|worker| !worker.is_finished()) { return Ok(false); }
+                    c.toggle_duplicates(0);
+                    expect(ui.get_p0_info().duplicates.contains("検査中"), "a new scan starts in difference-only mode")?;
+                    c.refresh_compare();
+                }
+                285 => {
+                    if !idle(&c) { return Ok(false); }
+                    let mut c = c.borrow_mut();
+                    expect(ui.get_p0_info().duplicates.is_empty(), "comparison reload drops the old duplicate scan")?;
+                    if c.duplicate_workers[0].as_ref().is_some_and(|worker| !worker.is_finished()) { return Ok(false); }
+                    c.toggle_duplicates(0);
+                    expect(ui.get_p0_info().duplicates.contains("検査中"), "a new scan starts after reload")?;
+                    c.end_compare(None);
+                    expect(ui.get_p0_info().duplicates.is_empty(), "ending comparison drops the old duplicate scan")?;
+                    s.pass("duplicate scans survive comparison marker changes and clear on layout changes, reload and exit");
+                }
+                286 => {
+                    if !idle(&c) { return Ok(false); }
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

@@ -372,7 +372,7 @@ impl Controller {
             }
         });
         let incomplete = c.base.each_ref().map(|snapshot| snapshot.incomplete);
-        let (aligned, shown) = compare::align(
+        let (mut aligned, shown) = compare::align(
             base,
             &matches.pairs,
             c.only_diff,
@@ -382,7 +382,6 @@ impl Controller {
         c.counts = aligned.counts;
         c.pending = aligned.pending;
         c.unreadable = aligned.unreadable;
-        let aligned = Rc::new(aligned);
         let panes = c.panes;
         if panes.iter().all(|&p| {
             self.panes[p]
@@ -394,12 +393,23 @@ impl Controller {
         }) {
             // The displayed entries have the same indexes. Update their markers
             // in place so background results do not disrupt an ongoing click.
+            aligned.pairs = self.panes[panes[0]]
+                .model
+                .compare
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .0
+                .pairs
+                .clone();
+            let aligned = Rc::new(aligned);
             for (side, p) in panes.into_iter().enumerate() {
                 *self.panes[p].model.compare.borrow_mut() = Some((aligned.clone(), side));
                 self.paint(p);
             }
             return;
         }
+        let aligned = Rc::new(aligned);
         // The cursor stays on its item (or its row, when the item is gone).
         let side = if self.active == c.panes[1] { 1 } else { 0 };
         let model = &self.panes[c.panes[side]].model;
@@ -508,6 +518,26 @@ impl Controller {
             self.recompare();
         }
     }
+
+    pub(super) fn smoke_folder_result(&mut self, path: Arc<PathBuf>, changed: bool) {
+        // Deliver the check in this UI tick independently of real worker timing.
+        let check = FolderCheck::new(Vec::new(), [false; 2]);
+        check
+            .sender
+            .as_ref()
+            .unwrap()
+            .send((
+                path,
+                compare::FolderResult {
+                    changed,
+                    unreadable: false,
+                },
+            ))
+            .unwrap();
+        self.compare.as_mut().unwrap().checking = Some(check);
+        self.apply_folder_checks();
+    }
+
     /// Back to the folders as loaded. `keep`: a pane that opened another folder (its list
     /// is already the new one).
     pub(super) fn end_compare(&mut self, keep: Option<usize>) {

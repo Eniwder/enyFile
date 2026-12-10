@@ -234,7 +234,7 @@ pub struct Diff {
 /// The rows both panes show: for each row the entry of each side, if any.
 #[derive(Debug, Default)]
 pub struct Aligned {
-    pub pairs: Vec<[Option<usize>; 2]>,
+    pub pairs: std::rc::Rc<Vec<[Option<usize>; 2]>>,
     pub diffs: Vec<Diff>,
     /// Entry index -> row, per side.
     pub rows: [Vec<usize>; 2],
@@ -258,6 +258,7 @@ pub fn align<'a>(
     incomplete: [bool; 2],
 ) -> (Aligned, [Vec<&'a Entry>; 2]) {
     let mut aligned = Aligned::default();
+    let visible_pairs = std::rc::Rc::make_mut(&mut aligned.pairs);
     let mut shown = [Vec::new(), Vec::new()];
     // A same-name file and folder are displayed as distinct rows, but each is known to exist.
     let names: [_; 2] = std::array::from_fn(|side| {
@@ -322,7 +323,7 @@ pub fn align<'a>(
         if only_diff && diff.kind == 0 && !diff.pending && !diff.unreadable {
             continue;
         }
-        let row = aligned.pairs.len();
+        let row = visible_pairs.len();
         let mut indexes = [None, None];
         for side in 0..2 {
             if let Some(entry) = pair[side] {
@@ -331,7 +332,7 @@ pub fn align<'a>(
                 shown[side].push(entry);
             }
         }
-        aligned.pairs.push(indexes);
+        visible_pairs.push(indexes);
         aligned.diffs.push(diff);
     }
     (aligned, shown)
@@ -803,11 +804,11 @@ mod tests {
         assert_eq!(new[0].name, decomposed);
         let (all, shown) = align(&old, &new, false);
         assert_eq!(all.counts, [0, 1, 0, 1]);
-        assert_eq!(all.pairs, [[Some(0), Some(0)], [None, Some(1)]]);
+        assert_eq!(all.pairs.as_slice(), [[Some(0), Some(0)], [None, Some(1)]]);
         assert_eq!(shown[1][0].name, composed);
         assert_eq!(shown[1][1].name, decomposed);
         let (only, shown) = align(&old, &new, true);
-        assert_eq!(only.pairs, [[None, Some(0)]]);
+        assert_eq!(only.pairs.as_slice(), [[None, Some(0)]]);
         assert_eq!(shown[1][0].name, decomposed);
 
         let (distinct, _) = align(&old, &new[..1], true);
@@ -833,7 +834,7 @@ mod tests {
         assert_eq!(all.counts, [1, 0, 0, 2]);
         assert_eq!(shown.each_ref().map(Vec::len), [3, 2]);
         let (only, shown) = align(&old, &new, true);
-        assert_eq!(only.pairs, [[Some(0), None]]);
+        assert_eq!(only.pairs.as_slice(), [[Some(0), None]]);
         assert_eq!(shown[0][0].name, "cASE.txt");
     }
 
@@ -899,7 +900,7 @@ mod tests {
         );
         let kinds: Vec<i32> = aligned.diffs.iter().map(|d| d.kind).collect();
         assert_eq!(kinds, [2, 1]);
-        assert_eq!(aligned.pairs, [[Some(0), None], [None, Some(0)]]);
+        assert_eq!(aligned.pairs.as_slice(), [[Some(0), None], [None, Some(0)]]);
     }
     #[test]
     fn which_cells_differ() {
