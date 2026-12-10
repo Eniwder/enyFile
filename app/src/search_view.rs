@@ -49,8 +49,7 @@ pub(super) struct Found {
     pub(super) running: bool,
     /// The query is answered: sort once the backlog is in, retaining incomplete status.
     pub(super) finished: Option<finder::Completion>,
-    /// The list still shows the previous query (or the folder) until the first results
-    /// come in, so typing does not blank it on every key.
+    /// A fresh walk for the same query retains its rows until new results arrive.
     pub(super) replace: bool,
 }
 /// The find bar is open for `pane`.
@@ -144,7 +143,7 @@ impl Controller {
             // Enter shows the text at once; Esc goes back to the folder.
             self.typing.stop();
             if ok {
-                self.query(finding.pane, text);
+                self.query(finding.pane, text, false);
             } else {
                 self.close_found(finding.pane);
             }
@@ -336,13 +335,7 @@ impl Controller {
     }
     /// Walks the tree again (F5, Alt+Z) and searches `text`.
     pub(super) fn search_tree(&mut self, p: usize, text: &str) {
-        if !self.session(p, true) {
-            return;
-        }
-        if let Some(found) = &mut self.panes[p].found {
-            found.text.clear();
-        }
-        self.query(p, text);
+        self.query(p, text, true);
     }
 
     /// A changed folder affects a walk rooted there or a walk that supplied the
@@ -393,19 +386,20 @@ impl Controller {
                         .as_ref()
                         .is_some_and(|f| f.pane == p && f.mode == 3)
                     {
-                        c.query(p, &text);
+                        c.query(p, &text, false);
                     }
                 }
             });
     }
     /// Shows what matches `text` below the folder in pane `p`; empty text goes back.
-    fn query(&mut self, p: usize, text: &str) {
+    fn query(&mut self, p: usize, text: &str, fresh: bool) {
         let text = text.trim();
         let Some(pattern) = listing::Pattern::new(text) else {
             self.close_found(p);
             return;
         };
-        if self.panes[p].found.as_ref().is_some_and(|f| f.text == text) {
+        let same_query = self.panes[p].found.as_ref().is_some_and(|f| f.text == text);
+        if same_query && !fresh {
             return;
         }
         if self.panes[p]
@@ -416,7 +410,7 @@ impl Controller {
             self.message("フォルダの読み込み中です");
             return;
         }
-        if !self.session(p, false) {
+        if !self.session(p, fresh) {
             return;
         }
         self.searches += 1;
@@ -442,7 +436,7 @@ impl Controller {
                 found.backlog.clear();
                 found.running = true;
                 found.finished = None;
-                found.replace = true;
+                found.replace = same_query;
             }
             None => {
                 pane.filter = None;
@@ -454,9 +448,23 @@ impl Controller {
                     backlog: Vec::new(),
                     running: true,
                     finished: None,
-                    replace: true,
+                    replace: false,
                 });
             }
+        }
+        if !same_query {
+            let model = &pane.model;
+            let volume = model.data.borrow().volume.clone();
+            let root = pane.found.as_ref().unwrap().root.clone();
+            let filter = pane.filter.as_ref().map(|(_, filter)| filter);
+            let snapshot = Snapshot::with_filter(root, Vec::new(), volume, filter);
+            model
+                .special
+                .set((snapshot.offset() == 1).then_some(Special::Parent));
+            *model.selection.borrow_mut() = Selection::default();
+            *model.data.borrow_mut() = Arc::new(snapshot);
+            model.page_start.set(0);
+            model.notify.reset();
         }
         self.busy(p, true);
         self.repaint(p);
@@ -512,20 +520,8 @@ impl Controller {
         let model = &pane.model;
         let filter = pane.filter.as_ref().map(|(_, f)| f);
         if replace {
-            let (rows, unfiltered) = match filter {
-                Some(filter) => (
-                    batch
-                        .iter()
-                        .filter(|e| filter.matches_entry(e))
-                        .cloned()
-                        .collect(),
-                    Some(Arc::new(batch)),
-                ),
-                None => (batch, None),
-            };
             let volume = model.data.borrow().volume.clone();
-            let mut snapshot = Snapshot::new(root, rows, volume);
-            snapshot.unfiltered = unfiltered;
+            let snapshot = Snapshot::with_filter(root, batch, volume, filter);
             let selection = Selection {
                 current: (!snapshot.rows.is_empty()).then_some(0),
                 ..Default::default()

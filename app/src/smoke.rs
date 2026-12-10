@@ -3199,6 +3199,48 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                 }
                 225 => {
                     s.pass("Ctrl+D scans only the active listing, marks sample and SHA-256 matches, and cancels with Esc");
+                    // Deliver replies explicitly in one UI tick so filesystem speed cannot
+                    // hide what the pane exposes before and between search results.
+                    let controller = &c;
+                    let mut c = controller.borrow_mut();
+                    let data = c.data(0);
+                    let index = data.rows.iter().position(|entry| entry.path.ends_with("one.txt")).unwrap();
+                    let row = data.rows[index].clone();
+                    c.panes[0].model.selection.borrow_mut().select(&data.rows, index, false, false, true);
+                    c.search_tree(0, "one.txt");
+                    let session = c.panes[0].finder.as_ref().unwrap().id;
+                    let first = c.panes[0].found.as_ref().unwrap().id;
+                    expect(c.data(0).rows.is_empty() && c.targets(0).is_empty(), "starting search hides normal rows and clears selection before any reply")?;
+                    expect(ui.get_p0_info().search == "one.txt" && (c.panes[0].busy.running() || ui.get_p0_busy()), "the pending query is shown as searching")?;
+                    c.finder_event(0, session, finder::Event::Found(first, vec![row.clone()], None));
+                    expect(c.data(0).rows.len() == 1, "the first batch is shown before completion")?;
+                    c.panes[0].model.selection.borrow_mut().select(&c.data(0).rows, 0, false, false, true);
+                    expect(!c.selected_paths(0).is_empty(), "the previous result is selected")?;
+                    c.search_tree(0, "absent-first");
+                    let stale_session = c.panes[0].finder.as_ref().unwrap().id;
+                    let stale = c.panes[0].found.as_ref().unwrap().id;
+                    expect(c.data(0).rows.is_empty() && c.targets(0).is_empty(), "changing the query clears previous search rows and selection")?;
+                    let operations = c.operations;
+                    c.delete(0, false);
+                    expect(c.operations == operations && row.path.is_file(), "Delete cannot act on an old selection")?;
+                    c.search_tree(0, "absent-second");
+                    let session = c.panes[0].finder.as_ref().unwrap().id;
+                    let current = c.panes[0].found.as_ref().unwrap().id;
+                    c.finder_event(0, stale_session, finder::Event::Found(stale, vec![row.clone()], None));
+                    c.finder_event(0, session, finder::Event::Found(stale, vec![row], None));
+                    expect(c.data(0).rows.is_empty(), "old sessions and old queries cannot supply rows")?;
+                    c.finder_event(0, session, finder::Event::Found(current, Vec::new(), Some(finder::Completion { limited: false, unreadable: 0 })));
+                    expect(c.data(0).rows.is_empty() && c.targets(0).is_empty(), "zero matches leave the list and selection empty")?;
+                    c.search_tree(0, "pending-escape");
+                    expect(c.panes[0].found.as_ref().is_some_and(|found| found.running), "the search is still running before Escape")?;
+                    drop(c);
+                    fkey(&ui, 0, slint::platform::Key::Escape);
+                    expect(controller.borrow().panes[0].found.is_none(), "Escape closes the search")?;
+                }
+                226 => {
+                    if !idle(&c) { return Ok(false); }
+                    expect(names(&c, 0).contains(&"one.txt".into()) && c.borrow().saved(0).current.is_some_and(|p| p.ends_with("one.txt")), "Escape restores the normal rows and saved cursor")?;
+                    s.pass("search clears old rows and selection, rejects stale replies, displays results progressively and restores the normal listing on Escape");
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());
