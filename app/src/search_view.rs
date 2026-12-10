@@ -32,9 +32,17 @@ pub(super) struct Session {
     pub(super) id: u64,
     pub(super) finder: Option<finder::Finder>,
     root: PathBuf,
+    show_hidden: bool,
+    follow_links: bool,
     pending_query: Option<(u64, listing::Pattern)>,
     /// Too many items to keep in memory: queries run on Enter only.
     pub(super) overflow: bool,
+}
+
+impl Session {
+    fn uses(&self, show_hidden: bool, follow_links: bool) -> bool {
+        self.show_hidden == show_hidden && self.follow_links == follow_links
+    }
 }
 /// Search results of query `id`; they grow while the walk runs.
 pub(super) struct Found {
@@ -91,7 +99,7 @@ impl Controller {
             filter,
         });
         // The walk starts now, so the first keys find a good part of the tree read.
-        if mode == 3 {
+        if mode == 3 && self.panes[p].found.is_none() {
             self.session(p, false);
         }
         if let Some(ui) = self.ui.upgrade() {
@@ -284,11 +292,13 @@ impl Controller {
         if root.as_os_str().is_empty() {
             return false;
         }
+        let show_hidden = self.config.show_hidden[p];
+        let follow_links = self.config.search_links;
         if !fresh
             && self.panes[p]
                 .finder
                 .as_ref()
-                .is_some_and(|s| s.root == root)
+                .is_some_and(|s| s.root == root && s.uses(show_hidden, follow_links))
         {
             return true;
         }
@@ -298,6 +308,8 @@ impl Controller {
             id,
             finder: None,
             root,
+            show_hidden,
+            follow_links,
             pending_query: None,
             overflow: false,
         });
@@ -314,8 +326,8 @@ impl Controller {
         let Some(finder) = pane.search_workers.start(|| {
             finder::Finder::start(
                 session.root.clone(),
-                self.config.show_hidden[p],
-                self.config.search_links,
+                session.show_hidden,
+                session.follow_links,
                 self.index_limit,
                 move |event| post(Reply::Finder(p, id, event)),
             )
@@ -368,7 +380,9 @@ impl Controller {
     /// Typing in the recursive search bar: the query waits for a pause in the keys.
     /// Past the index limit every query reads the disk, so it waits for Enter.
     fn query_typed(&mut self, p: usize, text: &str) {
-        if self.panes[p].finder.as_ref().is_some_and(|s| s.overflow) {
+        if self.panes[p].finder.as_ref().is_some_and(|s| {
+            s.overflow && s.uses(self.config.show_hidden[p], self.config.search_links)
+        }) {
             return;
         }
         // Erasing the text to type another keeps the results; Enter on it (or Esc, or
@@ -399,7 +413,13 @@ impl Controller {
             return;
         };
         let same_query = self.panes[p].found.as_ref().is_some_and(|f| f.text == text);
-        if same_query && !fresh {
+        if same_query
+            && !fresh
+            && self.panes[p]
+                .finder
+                .as_ref()
+                .is_some_and(|s| s.uses(self.config.show_hidden[p], self.config.search_links))
+        {
             return;
         }
         if self.panes[p]

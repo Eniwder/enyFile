@@ -3296,6 +3296,27 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                 228 => {
                     if !idle(&c) { return Ok(false); }
                     expect(names(&c, 0).contains(&"one.txt".into()), "the normal listing is restored after leaving the search with a sort in flight")?;
+                    let mut c = c.borrow_mut();
+                    let original = c.config.search_links;
+                    c.config.search_links = false;
+                    c.search_tree(0, "walk-settings");
+                    for (follow, reuse) in [(false, true), (true, false), (true, true), (false, false)] {
+                        let old = c.panes[0].finder.as_ref().unwrap().id;
+                        let displayed = c.data(0);
+                        c.config.search_links = follow;
+                        expect(Arc::ptr_eq(&c.data(0), &displayed), "changing walk settings keeps the displayed results")?;
+                        c.open_find(0, 3);
+                        expect(c.panes[0].finder.as_ref().unwrap().id == old, "opening the bar does not interrupt the displayed query")?;
+                        let query = format!("walk-settings-{}", c.searches);
+                        c.find_done(true, &query);
+                        expect((c.panes[0].finder.as_ref().unwrap().id == old) == reuse, "queries reuse the index only when link following matches")?;
+                    }
+                    c.config.search_links = original;
+                    c.close_found(0);
+                    s.pass("link following changes invalidate the index on the next query in both directions");
+                }
+                229 => {
+                    if !idle(&c) { return Ok(false); }
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;
                     return Err("done".into());

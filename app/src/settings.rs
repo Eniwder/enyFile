@@ -365,7 +365,7 @@ impl Controller {
                 let follow = ui.get_settings_search_links();
                 if follow != self.config.search_links {
                     self.config.search_links = follow;
-                    // The next search walks again; results on screen keep theirs until F5.
+                    // Keep displayed results. The next query checks the session's walk settings.
                     for pane in &mut self.panes {
                         if pane.found.is_none() {
                             pane.finder = None;
