@@ -3315,7 +3315,87 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     c.close_found(0);
                     s.pass("link following changes invalidate the index on the next query in both directions");
                 }
-                229 => {
+                229..=240 => {
+                    if !idle(&c) { return Ok(false); }
+                    let case = (s.step - 229) / 4;
+                    let phase = (s.step - 230) % 4;
+                    let base = root.join(format!("invalidated-tree-{case}"));
+                    let src = base.join("src").join("tree");
+                    let destination = base.join("dst");
+                    let old = if case == 2 { destination.join("tree") } else { src.clone() };
+                    let nested = old.join("nested");
+                    let controller = &c;
+                    let mut c = controller.borrow_mut();
+                    match phase {
+                        0 => {
+                            for dir in [&nested, &src.join("nested"), &destination] {
+                                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                            }
+                            for dir in [&old, &nested] {
+                                std::fs::write(dir.join("old.txt"), "old").map_err(|e| e.to_string())?;
+                            }
+                            if case == 2 {
+                                for dir in [&src, &src.join("nested")] {
+                                    std::fs::write(dir.join("new.txt"), "new").map_err(|e| e.to_string())?;
+                                }
+                            }
+                            for (p, path) in [&old, &nested, &old, &nested].into_iter().enumerate() {
+                                c.navigate(p, path.clone(), Mode::New(None));
+                            }
+                        }
+                        1 => {
+                            for p in [2, 3] {
+                                c.search_tree(p, "*.txt");
+                            }
+                        }
+                        2 => {
+                            if ![2, 3].into_iter().all(|p| pane_search_answered(&c, p, "*.txt")) {
+                                return Ok(false);
+                            }
+                            for p in 0..4 {
+                                c.panes[p].watch = None;
+                                expect(c.data(p).rows.iter().any(|row| row.name == "old.txt"), "every affected pane starts with an old file")?;
+                            }
+                            c.operations += 1;
+                            drop(c);
+                            let reply = if case == 0 {
+                                let parent = src.parent().unwrap();
+                                let (result, changes) = run_naming(NameKind::Rename(src.clone()), parent, "renamed");
+                                expect(result.is_ok(), "the directory rename succeeded")?;
+                                Reply::name(0, parent.to_path_buf(), None, changes, result)
+                            } else {
+                                let plan = paste::plan(&[src], &destination, case == 1, &mut |_| (paste::Answer::Replace, false))?
+                                    .ok_or("the folder transfer plan was cancelled")?;
+                                let _ole = shell::Apartment::new()?;
+                                let mut changes = ChangedFolders::default();
+                                let done = shell::transfer(&plan, None, &mut changes)?;
+                                expect(!done.aborted && !done.missed && done.kept.is_empty(), "the directory transfer succeeded")?;
+                                Reply::paste(0, destination, HashSet::new(), changes, Ok(PasteOutcome { moved: case == 1, ..Default::default() }))
+                            };
+                            let mut c = controller.borrow_mut();
+                            c.handle(reply);
+                            for p in 0..4 {
+                                expect(c.data(p).rows.is_empty() && c.targets(p).is_empty(), "rows from the previous directory contents are retired on completion")?;
+                            }
+                        }
+                        _ => {
+                            if ![2, 3].into_iter().all(|p| pane_search_answered(&c, p, "*.txt")) {
+                                return Ok(false);
+                            }
+                            for (p, path) in [&old, &nested, &old, &nested].into_iter().enumerate() {
+                                let data = c.data(p);
+                                expect(shell::shell_path(&data.dir) == shell::shell_path(path), "the old path is kept for retry")?;
+                                expect(data.rows.iter().all(|row| row.name != "old.txt"), "old paths remain absent after reading the affected folder")?;
+                                expect(data.rows.iter().any(|row| row.name == "new.txt") == (case == 2), "replacement contents publish only if the folder still exists")?;
+                            }
+                            for p in [2, 3] {
+                                c.navigate(p, root.join("duplicates"), Mode::New(None));
+                            }
+                            s.pass(["folder rename clears affected listings and searches", "folder move clears affected listings and searches", "folder replacement reloads affected listings and searches"][case]);
+                        }
+                    }
+                }
+                241 => {
                     if !idle(&c) { return Ok(false); }
                     ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested);
                     expect(!ui.window().is_visible(), "closing is allowed after the smoke operations")?;

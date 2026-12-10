@@ -1037,13 +1037,16 @@ pub fn transfer(
     let direct = beyond_shell(plan, &inside)?;
     // Execution can leave changes behind on error, including a failed restoration.
     for replacement in &plan.replacements {
-        changes.include_parent(&replacement.path);
+        changes.include_invalidated_item(&replacement.path);
     }
     for step in &plan.ops {
         changes.include(&step.dir);
         if plan.moved {
-            changes.include_parent(&step.source);
+            changes.include_invalidated_item(&step.source);
         }
+    }
+    for source in &plan.merged {
+        changes.include_invalidated_item(source);
     }
     changes.resolve_folders();
     let aside = set_aside(
@@ -1502,9 +1505,9 @@ pub fn rename(path: &Path, name: &str, changes: &mut crate::ChangedFolders) -> R
         os_path(path)?;
         os_path(&target)?;
         // No replace flag: an existing destination must remain untouched.
-        rename_plain(path, &target).map_err(|e| e.to_string())?;
-        changes.include_parent(path);
+        changes.include_invalidated_item(path);
         changes.resolve_folders();
+        rename_plain(path, &target).map_err(|e| e.to_string())?;
         return Ok(());
     }
     let _ole = Apartment::new()?;
@@ -1513,7 +1516,7 @@ pub fn rename(path: &Path, name: &str, changes: &mut crate::ChangedFolders) -> R
     // SAFETY: The name buffer is NUL-terminated and lives through queuing, which captures the name.
     unsafe { op.RenameItem(&item(path)?, PCWSTR(name.as_ptr()), None) }
         .map_err(|e| e.to_string())?;
-    changes.include_parent(path);
+    changes.include_invalidated_item(path);
     changes.resolve_folders();
     match finish(&op)? {
         false => Ok(()),
@@ -2639,6 +2642,32 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn renaming_a_junction_invalidates_its_path_without_refreshing_its_target() {
+        use crate::{NameKind, run_naming};
+
+        let root = tree("rename-junction-changes", &[r"target\nested\keep.txt"]);
+        let link = root.join("junction");
+        let target = root.join("target");
+        let created = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(created.status.success());
+        let (result, changes) = run_naming(NameKind::Rename(link.clone()), &root, "renamed");
+        let renamed = result.unwrap();
+        assert!(changes.affects(&root));
+        assert!(changes.invalidates(&link.join("nested")));
+        assert!(changes.affects_search(&link.join("nested")));
+        assert!(!changes.affects(&target));
+        assert!(!changes.affects_search(&target));
+        assert!(target.join(r"nested\keep.txt").exists());
+        std::fs::remove_dir(renamed.as_ref()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
@@ -2849,7 +2878,9 @@ mod tests {
             fresh: false,
             overwrites: None,
         });
-        assert!(transfer(&failing, None, &mut Default::default()).is_err());
+        let mut changes = crate::ChangedFolders::default();
+        assert!(transfer(&failing, None, &mut changes).is_err());
+        assert!(changes.subtrees.is_empty()); // Rejected before execution.
         assert_eq!(names(&root.join("dst")), ["Folder"]);
         assert_eq!(
             std::fs::read_to_string(root.join(r"dst\Folder\new.txt")).unwrap(),
@@ -2942,8 +2973,12 @@ mod tests {
                 .open(root.join(r"dst\B\old-b.txt"))
                 .unwrap()
         };
-        let error = transfer(&first, None, &mut Default::default()).unwrap_err();
+        let mut changes = crate::ChangedFolders::default();
+        let error = transfer(&first, None, &mut changes).unwrap_err();
         drop(held);
+        assert!(changes.invalidates(&root.join(r"dst\A\nested")));
+        assert!(changes.affects_search(&root.join(r"dst\B")));
+        assert!(!changes.invalidates(&root.join(r"src\A")));
         assert!(
             error.contains("退避できません") && !error.contains("残っています"),
             "{error}"
@@ -3179,6 +3214,7 @@ mod tests {
         assert!(root.join(r"dst\short.txt").is_file());
         assert!(!source.join("short.txt").exists());
         assert!(changes.affects(&source));
+        assert!(changes.invalidates(&source.join(format!(r"Deep\{deep}"))));
         assert!(changes.affects(&root.join("dst")));
         assert!(!changes.affects(&root));
         drop(held);

@@ -366,6 +366,9 @@ impl Controller {
             let pane = &mut self.panes[p];
             if let Some(found) = pane.found.as_ref().filter(|found| affected(&found.root)) {
                 let text = found.text.clone();
+                if changes.invalidates(&found.root) {
+                    self.clear_listing_rows(p);
+                }
                 self.search_tree(p, &text);
             } else if pane
                 .finder

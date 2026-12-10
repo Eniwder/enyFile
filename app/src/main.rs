@@ -1334,6 +1334,11 @@ impl Controller {
     ) {
         let visible = self.visible();
         for p in 0..self.panes.len() {
+            if self.panes[p].found.is_none() && changes.invalidates(&self.data(p).dir) {
+                self.panes[p].watch = None;
+                let empty = self.clear_listing_rows(p);
+                self.compare_listing_changed(p, false, &empty);
+            }
             let pane = &self.panes[p];
             if pane.found.is_some() {
                 continue;
@@ -1352,12 +1357,41 @@ impl Controller {
             let mode = mode(p, folder, pane);
             let folder = folder.clone();
             drop(data);
-            if matches!(mode, Mode::Made(_)) {
+            if changes.invalidates(&folder) && pane.pending.is_some() {
+                match pane.pending.clone().unwrap() {
+                    Mode::CompareRefresh => self.refresh_compare(),
+                    Mode::Sort => self.navigate(p, folder, mode),
+                    pending => self.submit_listing(p, folder, None, pending),
+                }
+            } else if matches!(mode, Mode::Made(_)) {
                 self.navigate(p, folder, mode);
             } else {
                 self.reload_or_mark_stale(p, folder, mode);
             }
         }
+    }
+    /// A replaced or removed tree can leave the current path unreadable. Keep the path
+    /// and history for retry, but discard rows that could now point at different items.
+    fn clear_listing_rows(&self, p: usize) -> Arc<Snapshot> {
+        let pane = &self.panes[p];
+        let model = &pane.model;
+        let old = model.data.borrow();
+        let data = Arc::new(Snapshot::with_filter(
+            old.dir.clone(),
+            Vec::new(),
+            old.volume.clone(),
+            self.listing_filter(p, &Mode::Sort),
+        ));
+        drop(old);
+        *model.data.borrow_mut() = data.clone();
+        *model.selection.borrow_mut() = Selection::default();
+        model
+            .special
+            .set((data.offset() == 1).then_some(Special::Parent));
+        model.page_start.set(0);
+        model.notify.reset();
+        self.paint(p);
+        data
     }
     fn file_done(&mut self, completion: FileCompletion) {
         let FileCompletion {
@@ -2972,7 +3006,7 @@ fn run_naming(
 #[derive(Default)]
 struct ChangedFolders {
     folders: HashSet<PathBuf>,
-    // Recursive deletions can change contents even when the selected directory survives.
+    // Trees whose old contents or paths may no longer be valid.
     subtrees: HashSet<PathBuf>,
     // Shell items without file paths can have sources we cannot identify.
     unknown_sources: bool,
@@ -2980,20 +3014,32 @@ struct ChangedFolders {
 
 impl ChangedFolders {
     fn for_delete(items: &[PathBuf]) -> Self {
-        use std::os::windows::fs::MetadataExt;
-        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
         let mut changes = Self::default();
         for item in items {
-            changes.include_parent(item);
-            if std::fs::symlink_metadata(item).is_ok_and(|metadata| {
-                metadata.is_dir()
-                    && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
-            }) {
-                changes.subtrees.insert(item.clone());
-            }
+            changes.include_invalidated_item(item);
         }
         changes.resolve_folders();
         changes
+    }
+
+    fn include_invalidated_item(&mut self, item: &Path) {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        self.include_parent(item);
+        if let Ok(metadata) = std::fs::symlink_metadata(item) {
+            let attributes = metadata.file_attributes();
+            if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                self.subtrees.insert(shell::shell_path(item));
+                // An operation on a link invalidates its own path, not the target tree.
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+                    && let Ok(resolved) = std::fs::canonicalize(item)
+                {
+                    self.subtrees.insert(shell::shell_path(&resolved));
+                }
+            }
+        }
     }
 
     fn include_parent(&mut self, item: &Path) {
@@ -3010,10 +3056,14 @@ impl ChangedFolders {
         let normalized = shell::shell_path(folder);
         self.folders.contains(folder)
             || self.folders.contains(&normalized)
-            || self
-                .subtrees
-                .iter()
-                .any(|root| normalized.starts_with(root))
+            || self.invalidates(folder)
+    }
+
+    fn invalidates(&self, folder: &Path) -> bool {
+        !self.subtrees.is_empty() && {
+            let folder = shell::shell_path(folder);
+            self.subtrees.iter().any(|root| folder.starts_with(root))
+        }
     }
 
     fn affects_search(&self, root: &Path) -> bool {
@@ -3031,7 +3081,6 @@ impl ChangedFolders {
     // for panes whose listing was already canonicalized.
     fn resolve_folders(&mut self) {
         Self::resolve_paths(&mut self.folders);
-        Self::resolve_paths(&mut self.subtrees);
     }
 
     fn resolve_paths(paths: &mut HashSet<PathBuf>) {
