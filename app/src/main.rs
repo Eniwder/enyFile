@@ -90,6 +90,14 @@ enum FilterChange {
     Applying(Option<Filter>),
 }
 
+impl FilterChange {
+    fn desired(&self) -> &Option<Filter> {
+        match self {
+            Self::Queued(desired) | Self::Applying(desired) => desired,
+        }
+    }
+}
+
 struct Job {
     progress: Arc<Mutex<Instant>>,
     generation: u64,
@@ -1157,12 +1165,9 @@ impl Controller {
         let pane = &self.panes[p];
         let filter_change = filter_change.or_else(|| {
             if pane.pending_path == path && self.keeps_listing_filter(p, &mode) {
-                match &pane.pending_filter {
-                    Some(FilterChange::Queued(desired) | FilterChange::Applying(desired)) => {
-                        Some(desired.clone())
-                    }
-                    None => None,
-                }
+                pane.pending_filter
+                    .as_ref()
+                    .map(|change| change.desired().clone())
             } else {
                 None
             }

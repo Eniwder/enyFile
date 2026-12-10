@@ -282,10 +282,10 @@ impl Controller {
         }
         let filter = listing::Pattern::new(text).map(|f| (text.trim().to_string(), f));
         let pane = &mut self.panes[p];
-        let requested = match &pane.pending_filter {
-            Some(FilterChange::Queued(filter) | FilterChange::Applying(filter)) => filter,
-            None => &pane.filter,
-        };
+        let requested = pane
+            .pending_filter
+            .as_ref()
+            .map_or(&pane.filter, FilterChange::desired);
         if *requested == filter {
             return;
         }
@@ -436,13 +436,11 @@ impl Controller {
             return;
         };
         let same_query = self.panes[p].found.as_ref().is_some_and(|f| f.text == text);
-        if same_query
-            && !fresh
-            && self.panes[p]
-                .finder
-                .as_ref()
-                .is_some_and(|s| s.uses(self.config.show_hidden[p], self.config.search_links))
-        {
+        let same_walk_settings = self.panes[p]
+            .finder
+            .as_ref()
+            .map(|s| s.uses(self.config.show_hidden[p], self.config.search_links));
+        if same_query && !fresh && same_walk_settings == Some(true) {
             return;
         }
         if self.panes[p]
@@ -468,6 +466,13 @@ impl Controller {
                 session.pending_query = Some((id, pattern));
             }
         }
+        let filter_change = if same_query && same_walk_settings != Some(false) {
+            pane.pending_filter
+                .take()
+                .map(|change| change.desired().clone())
+        } else {
+            None
+        };
         // A sort in flight is of the old results: its reply is dropped by the new generation.
         pane.invalidate_listing();
         pane.pending = None;
@@ -510,7 +515,13 @@ impl Controller {
             model.page_start.set(0);
             model.notify.reset();
         }
-        self.busy(p, true);
+        if filter_change.is_some() {
+            // Reuse the listing transaction. New batches wait for its commit or failure,
+            // then use the same applied condition as the rows already on screen.
+            self.rearrange_with_filter(p, filter_change);
+        } else {
+            self.busy(p, true);
+        }
         self.repaint(p);
     }
     /// Leaves the search results for the folder as it was (Esc, "..", Backspace).

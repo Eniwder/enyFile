@@ -181,12 +181,19 @@ fn check_search_exit(ui: &App, c: &mut Controller, other: PathBuf) -> Result<(),
             .borrow_mut()
             .select(&c.data(0).rows, 0, false, false, true);
         let displayed = c.data(0);
+        c.set_filter(0, "*.bin");
+        let applying = c.panes[0].generation;
         if case == 2 {
             c.navigate(0, other.clone(), Mode::New(None));
         } else {
             c.key(0, escape.clone());
         }
         let generation = c.panes[0].generation;
+        c.complete(0, applying, Ok(displayed.clone()));
+        expect(
+            c.panes[0].pending_filter.is_none() && c.panes[0].filter.is_none(),
+            "leaving search discards a pending search filter",
+        )?;
         c.finder_event(
             0,
             session,
@@ -277,8 +284,17 @@ fn check_search_filters(ui: &App, c: &mut Controller) -> Result<(), String> {
             "existing and appended rows use the same filter",
         )
     };
-    for (old, new) in [("", "*.txt"), ("*.txt", "one*"), ("one*", "")] {
+    for (old, requested, refresh) in [
+        ("", "*.txt", None),
+        ("*.txt", "one*", None),
+        ("one*", "", None),
+        ("", "*.txt", Some((false, false))),
+        ("*.txt", "one*", Some((true, true))),
+        ("one*", "", Some((false, true))),
+        ("*.txt", "one*", Some((true, false))),
+    ] {
         for failure in [None, Some(false), Some(true)] {
+            let mut new = requested;
             c.search_tree(0, &format!("filter-regression-{}", c.searches));
             let session = c.panes[0].finder.as_ref().unwrap().id;
             let query = c.panes[0].found.as_ref().unwrap().id;
@@ -305,11 +321,72 @@ fn check_search_filters(ui: &App, c: &mut Controller) -> Result<(), String> {
             } else {
                 c.set_filter(0, new);
             }
+            let (session, query) = if let Some((delete, other_pane)) = refresh {
+                let before = c.data(0);
+                let obsolete = c.panes[0].generation;
+                let dir = before.dir.clone();
+                let mut changes = ChangedFolders::default();
+                changes.include(&dir);
+                let outcome = if delete {
+                    FileOutcome::Delete {
+                        result: Ok(false),
+                        answered: true,
+                    }
+                } else {
+                    FileOutcome::Name(
+                        usize::from(other_pane),
+                        dir.clone(),
+                        Ok(Arc::new(dir.join("one.txt"))),
+                    )
+                };
+                c.operations += 1;
+                c.file_done(FileCompletion {
+                    changes,
+                    search_root: (!other_pane).then_some(dir),
+                    outcome,
+                });
+                let restarted = c.panes[0].generation;
+                c.complete(0, obsolete, Ok(before.clone()));
+                expect(
+                    restarted != obsolete
+                        && c.panes[0].pending.is_some()
+                        && Arc::ptr_eq(&c.data(0), &before),
+                    "refresh replaces the old filter job and ignores its reply",
+                )?;
+                if delete && !other_pane && failure.is_none() {
+                    new = "one.txt";
+                    c.set_filter(0, new);
+                    c.complete(0, restarted, Ok(before.clone()));
+                    expect(
+                        Arc::ptr_eq(&c.data(0), &before),
+                        "the carried request cannot overwrite a newer filter edit",
+                    )?;
+                }
+                c.finder_event(
+                    0,
+                    session,
+                    finder::Event::Found(query, vec![row("two.bin")], None),
+                );
+                (
+                    c.panes[0].finder.as_ref().unwrap().id,
+                    c.panes[0].found.as_ref().unwrap().id,
+                )
+            } else {
+                (session, query)
+            };
             let generation = c.panes[0].generation;
             c.finder_event(
                 0,
                 session,
-                finder::Event::Found(query, vec![row("two.bin"), row("sample-only.txt")], None),
+                finder::Event::Found(
+                    query,
+                    if refresh.is_some() {
+                        vec![row("one.txt"), row("two.bin"), row("sample-only.txt")]
+                    } else {
+                        vec![row("two.bin"), row("sample-only.txt")]
+                    },
+                    None,
+                ),
             );
             applied(c, old, 1)?;
             match failure {
@@ -348,6 +425,27 @@ fn check_search_filters(ui: &App, c: &mut Controller) -> Result<(), String> {
             )?;
         }
     }
+    let committed = c.panes[0].filter.clone();
+    c.set_filter(0, "*.bin");
+    let obsolete = c.panes[0].generation;
+    let before = c.data(0);
+    c.search_tree(0, "different-filter-regression-query");
+    c.complete(0, obsolete, Ok(before));
+    expect(
+        c.panes[0].pending_filter.is_none()
+            && c.panes[0].filter == committed
+            && c.data(0).rows.is_empty(),
+        "changing the search query drops the pending filter and old rows",
+    )?;
+    c.set_filter(0, "*.bin");
+    let original = c.config.search_links;
+    c.config.search_links = !original;
+    c.search_tree(0, "different-filter-regression-query");
+    c.config.search_links = original;
+    expect(
+        c.panes[0].pending_filter.is_none() && c.panes[0].filter == committed,
+        "changing the walk settings drops the pending filter even for the same search text",
+    )?;
     c.close_found(0);
     Ok(())
 }
@@ -3528,7 +3626,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                 229 => {
                     if !idle(&c) { return Ok(false); }
                     check_search_filters(&ui, &mut c.borrow_mut())?;
-                    s.pass("search batches keep the applied filter through addition, change, removal, failures, timeouts and retries");
+                    s.pass("search refreshes preserve pending filter changes and apply them consistently across batches, failures and newer requests");
                 }
                 230..=241 => {
                     if !idle(&c) { return Ok(false); }
