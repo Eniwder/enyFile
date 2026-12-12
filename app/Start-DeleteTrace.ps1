@@ -8,6 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if ($TraceDirectory) {
+    $traceRoot = Join-Path (Split-Path $PSScriptRoot) 'results\delete-trace'
     $session = 'enyFile-Delete-' + [IO.Path]::GetFileName($TraceDirectory)
     $etl = Join-Path $TraceDirectory 'file-io.etl'
     $status = Join-Path $TraceDirectory 'trace-status.txt'
@@ -43,6 +44,7 @@ if ($TraceDirectory) {
             $output = & $logman stop $session -ets
             if ($LASTEXITCODE -eq 0) {
                 Add-Content -LiteralPath $status -Value 'Saved'
+                & (Join-Path $PSScriptRoot 'Remove-OldDeleteTraces.ps1') -Root $traceRoot
             } else {
                 Add-Content -LiteralPath $status -Value "Stop error: $output"
             }
