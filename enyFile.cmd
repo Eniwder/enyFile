@@ -33,4 +33,4 @@ if not exist "%EXE%" (
     pause
     exit /b 1
 )
-start "" "%EXE%" %*
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%app\Start-DeleteTrace.ps1" %*
