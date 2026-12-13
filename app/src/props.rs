@@ -43,6 +43,8 @@ pub struct Info {
     pub created: Option<SystemTime>,
     /// Of the item itself, not a link's target.
     pub attributes: u32,
+    /// Version and hash reads follow links, so the target may require a download.
+    remote_content: bool,
     pub link: Option<PathBuf>,
     /// File version from the version resource (exe, dll, ...), as Explorer's 詳細 tab shows it.
     pub version: Option<String>,
@@ -82,11 +84,16 @@ pub enum Hashing {
 
 const ZONE_STREAM: &str = "Zone.Identifier";
 
+fn content_is_remote(item: u32, target: u32) -> bool {
+    (item | target) & REMOTE != 0
+}
+
 pub fn read(path: &Path) -> Result<Info, String> {
     let own = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     // Size and times of what a link points to, as opening it would see; the link's own when
     // the target is gone.
     let meta = std::fs::metadata(path).unwrap_or_else(|_| own.clone());
+    let remote_content = content_is_remote(own.file_attributes(), meta.file_attributes());
     let link = own
         .file_type()
         .is_symlink()
@@ -105,9 +112,10 @@ pub fn read(path: &Path) -> Result<Info, String> {
         modified: meta.modified().ok(),
         created: meta.created().ok(),
         attributes: own.file_attributes(),
+        remote_content,
         link,
         // A cloud file would be downloaded just to look.
-        version: (!meta.is_dir() && own.file_attributes() & REMOTE == 0)
+        version: (!meta.is_dir() && !remote_content)
             .then(|| version(path))
             .flatten(),
         zone,
@@ -708,9 +716,7 @@ impl Controller {
             }
             let start = match &info {
                 Ok(info)
-                    if !info.directory
-                        && info.attributes & REMOTE == 0
-                        && info.cached_sha256.is_none() =>
+                    if !info.directory && !info.remote_content && info.cached_sha256.is_none() =>
                 {
                     Some(info.size)
                 }
@@ -786,7 +792,7 @@ impl Controller {
         props.hash = match &info {
             Ok(info) if info.directory => HashState::None,
             Ok(info) if let Some(hex) = &info.cached_sha256 => HashState::Done(hex.clone(), true),
-            Ok(info) if info.attributes & REMOTE != 0 => HashState::Waiting,
+            Ok(info) if info.remote_content => HashState::Waiting,
             Ok(info) => HashState::Running(0, info.size),
             Err(_) => HashState::None,
         };
@@ -1065,6 +1071,21 @@ fn usage_job(id: u64, path: &Path, cancel: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_reads_respect_cloud_flags_on_either_side_of_a_link() {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let link = FILE_ATTRIBUTE_REPARSE_POINT.0;
+        assert!(content_is_remote(link, FILE_ATTRIBUTE_OFFLINE.0));
+        assert!(content_is_remote(
+            link | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0,
+            0
+        ));
+        assert!(!content_is_remote(link, 0));
+    }
 
     #[test]
     fn props_workers_keep_busy_slots_and_start_only_the_latest_pending_job() {
