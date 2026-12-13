@@ -334,7 +334,13 @@ fn find(
         if stop.load(Ordering::Relaxed) {
             return None;
         }
-        if candidates.len() == 1 {
+        if let [i] = candidates[..] {
+            // A file symlink counts as unreadable even without a size match.
+            if rows[i].attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+                && let Err(error) = candidate_data(&rows[i].path)
+            {
+                result.record_error(i, error);
+            }
             continue;
         }
         let mut samples = HashMap::<_, Vec<_>>::new();
@@ -446,6 +452,7 @@ mod tests {
             unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
         }
         fs::remove_file(&*rows[8].path).unwrap();
+        rows[8].attributes |= FILE_ATTRIBUTE_REPARSE_POINT.0;
         for row in &rows[3..=7] {
             assert_eq!(
                 read_candidate::<()>(row, |_| panic!("remote file reached content read")),
@@ -453,7 +460,28 @@ mod tests {
             );
         }
         let stop = AtomicBool::new(false);
+        let link = dir.join("link.txt");
+        match std::os::windows::fs::symlink_file(&*rows[0].path, &link) {
+            Ok(()) => {
+                let mut linked = rows[0].clone();
+                linked.path = Arc::new(link);
+                linked.attributes |= FILE_ATTRIBUTE_REPARSE_POINT.0;
+                let pair = [linked, rows[0].clone()];
+                for exact in [false, true] {
+                    for count in [1, 2] {
+                        let result = find(&pair[..count], None, exact, &stop).unwrap();
+                        assert_eq!(result.unreadable, 1);
+                        assert_eq!(result.groups, 0);
+                    }
+                }
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => {} // No symlink privilege.
+            Err(e) => panic!("{e}"),
+        }
         for exact in [false, true] {
+            // A missing reparse point cannot be classified even when its size is unique.
+            let single = find(&rows, Some(vec![8]), exact, &stop).unwrap();
+            assert_eq!(single.unreadable, 1);
             let result = find(&rows, None, exact, &stop).unwrap();
             assert_eq!(result.groups, 1);
             assert_eq!(
