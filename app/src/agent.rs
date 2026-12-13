@@ -139,8 +139,7 @@ pub struct Request {
     pub panes: Vec<PathBuf>,
     pub panes_writable: bool,
     pub memory: PathBuf,
-    /// The memory as the user last accepted it: what the agent gets. None (not known yet)
-    /// takes the file as it is.
+    /// None retries the initial baseline after a failed startup read.
     pub approved: Option<String>,
     /// Continue this conversation; None starts a new one.
     pub session: Option<String>,
@@ -168,6 +167,8 @@ pub enum Event {
     /// What runs right now (shown in the panel header, not kept).
     Status(String),
     Log(Kind, String),
+    /// The first successful read after startup failed, before the CLI may edit it.
+    MemoryBaseline(String),
     /// The memory file differs from `Request::approved`: its contents now, for the user to
     /// accept or put back. Comes before `Finished`, whatever the outcome.
     Memory(String),
@@ -299,11 +300,11 @@ fn version_output(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, S
 
 /// Runs the request on its own thread; `sink` gets the events and finally `Finished`.
 /// `sink` returning false (the window is gone) stops the run.
-pub fn start(request: Request, sink: impl Fn(Event) -> bool + Send + 'static) -> Run {
+pub fn start(mut request: Request, sink: impl Fn(Event) -> bool + Send + 'static) -> Run {
     let shared = Arc::new(Shared::default());
     let run = Run(shared.clone());
     std::thread::spawn(move || {
-        let mut outcome = execute(&request, &shared, &sink);
+        let mut outcome = execute(&mut request, &shared, &sink);
         // Checked on every end, cancelled or failed too: the agent may have written before.
         if let Some(approved) = &request.approved {
             match read_memory_file(&request.memory) {
@@ -407,17 +408,24 @@ fn check_writable(request: &Request, program: &Path, writable: &[PathBuf]) -> Re
     Ok(())
 }
 
-fn execute(request: &Request, shared: &Shared, sink: &dyn Fn(Event) -> bool) -> Outcome {
+fn execute(request: &mut Request, shared: &Shared, sink: &dyn Fn(Event) -> bool) -> Outcome {
     let memory = match read_memory(&request.memory) {
         Ok(memory) => memory,
         Err(e) => return Outcome::Failed(format!("メモリファイルを用意できません: {e}")),
     };
     // A change not accepted yet (the filer closed during a run, an edit by hand) never
     // reaches the agent: the user sees it first.
-    let memory = match &request.approved {
+    match &request.approved {
         Some(approved) if *approved != memory => return Outcome::MemoryPending,
-        _ => cut_memory(memory),
-    };
+        Some(_) => {}
+        None => {
+            if !sink(Event::MemoryBaseline(memory.clone())) {
+                return Outcome::Cancelled;
+            }
+            request.approved = Some(memory.clone());
+        }
+    }
+    let memory = cut_memory(memory);
     let program = match codex::locate(request.program.as_deref()) {
         Ok(program) => program,
         Err(e) => return Outcome::Failed(e),
@@ -1229,6 +1237,35 @@ mod tests {
     }
 
     #[test]
+    fn first_successful_memory_read_is_checked_again_on_failure() {
+        let dir = std::env::temp_dir().join(format!("enyfile-baseline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("memory.md");
+        std::fs::write(&file, [0xff]).unwrap();
+        assert!(read_memory(&file).is_err());
+        std::fs::write(&file, "修正済み").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _run = start(
+            Request {
+                program: Some(dir.join("missing.exe")),
+                memory: file.clone(),
+                ..request(None, Access::Folder)
+            },
+            move |event| {
+                if matches!(event, Event::MemoryBaseline(_)) {
+                    std::fs::write(&file, "外部編集").unwrap();
+                }
+                tx.send(event).is_ok()
+            },
+        );
+        let next = || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(next(), Event::MemoryBaseline("修正済み".into()));
+        assert_eq!(next(), Event::Memory("外部編集".into()));
+        assert!(matches!(next(), Event::Finished(Outcome::Failed(_))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn oversized_cli_record_stops_the_job_and_reports_failure() {
         let root = std::env::temp_dir().join(format!("enyfile-cli-limit-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1248,19 +1285,19 @@ mod tests {
             ..request(None, Access::Folder)
         };
         assert!(matches!(
-            execute(&request, &shared, &|_| true),
+            execute(&mut request, &shared, &|_| true),
             Outcome::Failed(ref message) if message.contains("Codex CLI を含む")
         ));
         request.cwd = work;
         request.access = Access::Extra;
         request.extra = vec![root.clone()];
         assert!(matches!(
-            execute(&request, &shared, &|_| true),
+            execute(&mut request, &shared, &|_| true),
             Outcome::Failed(ref message) if message.contains("Codex CLI を含む")
         ));
         request.extra.clear();
         let started = std::time::Instant::now();
-        let outcome = execute(&request, &shared, &|_| true);
+        let outcome = execute(&mut request, &shared, &|_| true);
         assert!(
             matches!(outcome, Outcome::Failed(ref message) if message.contains("16 MiB")),
             "{outcome:?}"

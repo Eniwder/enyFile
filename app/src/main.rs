@@ -1632,15 +1632,13 @@ impl Controller {
             Reply::AgentVersion(generation, version) => {
                 self.agent_version_received(generation, version);
             }
-            Reply::MemoryBaseline(Ok(text)) => {
-                if self.config.agent_memory_approved.is_none() {
-                    self.config.agent_memory_approved = Some(text);
-                    if let Err(e) = self.save_config() {
-                        self.fail(format!("設定を保存できません: {e}"));
-                    }
+            Reply::MemoryBaseline(result) => {
+                self.agent.reading_baseline = false;
+                match result {
+                    Ok(text) => self.accept_initial_memory(text),
+                    Err(error) => self.fail(error),
                 }
             }
-            Reply::MemoryBaseline(Err(error)) => self.fail(error),
             Reply::MemoryRestored(result) => self.memory_restored(result),
             Reply::AgentFound(hint) => {
                 if let Some(ui) = self.ui.upgrade() {
@@ -3834,6 +3832,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // development build and folders from older versions). Off the UI thread.
         let memory = c.config.agent_memory();
         let known = c.config.agent_memory_approved.is_some();
+        c.agent.reading_baseline = !known;
         std::thread::spawn(move || {
             // Before this check existed the file was trusted as it was: so it is, once.
             match agent::read_memory(&memory) {

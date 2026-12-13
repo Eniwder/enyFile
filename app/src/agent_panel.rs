@@ -33,6 +33,7 @@ pub(super) struct Agent {
     pub(super) clock: slint::Timer,
     /// The memory file's changed text the dialog asks about.
     memory: Option<String>,
+    pub(super) reading_baseline: bool,
     restoring_memory: bool,
 }
 /// The panel keeps this many log lines, and ↑ goes back this many requests.
@@ -58,6 +59,7 @@ impl Agent {
             version_generation: 0,
             clock: slint::Timer::default(),
             memory: None,
+            reading_baseline: false,
             restoring_memory: false,
         }
     }
@@ -226,6 +228,10 @@ impl Controller {
         if text.is_empty() || !self.config.agent_enabled || self.agent.restoring_memory {
             return false;
         }
+        if self.agent.reading_baseline {
+            self.message("メモリの初回読み込みが終わってから送ってください");
+            return false;
+        }
         if self.agent.run.is_some() {
             self.message("エージェントの実行中です。終わるか中断してから送ってください");
             return false;
@@ -318,7 +324,12 @@ impl Controller {
                 let accepted = CONTROLLER.with(|cell| {
                     let controller = cell.borrow().clone();
                     if let Some(c) = controller {
-                        c.borrow_mut().handle(Reply::Agent(id, event));
+                        let mut c = c.borrow_mut();
+                        // A cancelled first run must not establish a baseline for its successor.
+                        if matches!(event, agent::Event::MemoryBaseline(_)) && id != c.agent.id {
+                            return false;
+                        }
+                        c.handle(Reply::Agent(id, event));
                         true
                     } else {
                         false
@@ -386,12 +397,11 @@ impl Controller {
         }
     }
     pub(super) fn agent_event(&mut self, id: u64, event: agent::Event) {
-        // A run 新しい会話 left behind still has its memory change asked about.
-        if id != self.agent.id && !matches!(event, agent::Event::Memory(_)) {
-            return;
-        }
+        // Memory belongs to the app even when 新しい会話 left this run behind.
         match event {
+            agent::Event::MemoryBaseline(text) => self.accept_initial_memory(text),
             agent::Event::Memory(text) => self.memory_changed(text),
+            _ if id != self.agent.id => {}
             agent::Event::Session(session) => self.agent.session = Some(session),
             agent::Event::Status(status) => {
                 self.agent.status = status;
@@ -434,6 +444,14 @@ impl Controller {
                 // Folders the watch does not cover (other panes' parents, moved-to places)
                 // show the agent's changes too.
                 self.refresh_shown(None);
+            }
+        }
+    }
+    pub(super) fn accept_initial_memory(&mut self, text: String) {
+        if self.config.agent_memory_approved.is_none() {
+            self.config.agent_memory_approved = Some(text);
+            if let Err(e) = self.save_config() {
+                self.fail(format!("設定を保存できません: {e}"));
             }
         }
     }
