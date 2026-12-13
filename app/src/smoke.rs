@@ -2344,6 +2344,8 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let value = |label: &str| rows.iter().find(|(l, _, _)| l == label).map(|(_, v, _)| v.clone()).unwrap_or_default();
                     expect(value("サイズ") == listing::format_size(4321) && value("内容") == "ファイル1、フォルダー1", &format!("folder totals: {rows:?}"))?;
                     ui.invoke_props_close();
+                    // Remove the fixture junction itself before the workspace is cleaned up.
+                    std::fs::remove_dir(root.join("cmpL/sized/back")).map_err(|e| e.to_string())?;
                     s.pass("folder properties add up the size, skipping junctions");
                 }
                 78 | 81 | 84 => {
