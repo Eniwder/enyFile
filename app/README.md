@@ -72,16 +72,20 @@ README のアニメーション（`docs/demo.webp`）は `.\app\Demo.ps1` で作
 
 1. `app/Cargo.toml` の `version` を上げ、`cargo update -p enyfile --manifest-path app/Cargo.toml` で `app/Cargo.lock` のバージョンを合わせる。両方をコミットする。
 2. クリップボード・貼り付け・D&D・ファイル操作や UI の連携を変えた場合は、作業ツリーをクリーンにして配布対象のコミットで `.\app\Check.ps1 -SmokeOnly` を実行する。実際の Explorer や Windows の対話操作が関係する変更は、該当する手動ケースも同じビルドで確認する。
-3. `main` を push し、上記のコミットを明示してバージョンと同じタグを付けて push する。
+3. 配布対象のコミット SHA を控え、`main` を push する。その SHA に対する `main` の push で起動した CI の `deny` ジョブが `completed` かつ `success` になったことを確認する。
+4. 確認した SHA にバージョンと同じタグを付けて push する。
 
 ```powershell
 $releaseCommit = git rev-parse HEAD  # 配布するコミットをチェックアウトした状態で
 git push origin main
-git tag v1.12.1 $releaseCommit
-git push origin refs/tags/v1.12.1
+gh run list --workflow ci.yml --branch main --event push --commit $releaseCommit --json databaseId,headSha,url
+# 上の一覧で対象の実行 ID を確認し、下の RUN_ID に入れる
+gh run view RUN_ID --json headSha,jobs --jq '{headSha, deny: [.jobs[] | select(.name == "deny") | {status, conclusion}]}'
 ```
 
-[Release](../.github/workflows/release.yml) はタグのコミットで [CI](../.github/workflows/ci.yml) を呼び出す。Windows の整形・Clippy・ビルド・テストと依存関係検査がすべて成功すると、その実行で作成した ZIP と SHA-256 を公開ジョブが受け取る。公開ジョブはタグのコミットと ZIP のハッシュを照合し、ZIP と収録した exe の来歴を証明してから公開する。ブランチや PR の CI は早期フィードバック用で、リリースの判定はタグの実行で完結する。
+`headSha` が `$releaseCommit` と一致し、`deny` の成功を確認できた時点で `git tag vX.Y.Z $releaseCommit`、`git push origin refs/tags/vX.Y.Z` を実行する。実行やジョブが見つからない場合、実行中、失敗、キャンセル、スキップの場合はタグ作成を保留する。依存関係や配布対象を変更した場合は、変更後の SHA で確認し直す。
+
+[Release](../.github/workflows/release.yml) はタグのコミットで [CI](../.github/workflows/ci.yml) を呼び出す。レジストリの状態はタグ作成前の確認後も変わり得るため、タグ側でも依存関係を検査する。Windows の整形・Clippy・ビルド・テストと依存関係検査がすべて成功すると、その実行で作成した ZIP と SHA-256 を公開ジョブが受け取る。公開ジョブはタグのコミットと ZIP のハッシュを照合し、ZIP と収録した exe の来歴を証明してから公開する。
 
 タグの push は公開の開始。タグの Release ワークフローが成功し、GitHub Release に ZIP と SHA-256 が公開されたことを確認して完了とする。検証に失敗したときは、環境由来なら同じ実行を再試行し、修正が必要なら修正コミットと新しいバージョンのタグを使う。公開処理が失敗して同じタグの下書きが残った場合は、その下書きを削除してから同じ実行を再試行する。`v*` タグの更新・削除はリポジトリのルールで禁止されている。新しいリリースにはこの手順を含むコミットを使う。
 
