@@ -2429,6 +2429,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                 91 => {
                     let dir = root.join("worker-start");
                     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+                    std::fs::write(dir.join("before.txt"), b"before").map_err(|e| e.to_string())?;
                     std::fs::write(dir.join("original.txt"), b"original").map_err(|e| e.to_string())?;
                     ui.invoke_navigate(0, display(&dir).into());
                 }
@@ -2466,6 +2467,25 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(dnd::destination_available(&ui, 1)?, "drop destination is available after startup failure")?;
                     if s.step == 95 {
                         s.pass("paste and delete startup failures recover through keyboard and menu");
+                        use slint::platform::Key;
+                        let other = index(&c, 0, "before.txt")?;
+                        let previous = row.min(other) as usize;
+                        let row = row.max(other);
+                        click(&ui, 0, row, false);
+                        let row = row as usize;
+                        expect(c.borrow().cursor_row(0) == row, "cursor starts on the deletion target")?;
+                        {
+                            // Hold the Shell reply so the input before confirmation is deterministic.
+                            let mut c = c.borrow_mut();
+                            c.operations += 1;
+                            c.confirming += 1;
+                        }
+                        fkey(&ui, 0, Key::LeftArrow);
+                        expect(c.borrow().cursor_row(0) == row, "Left keeps the cursor on the deletion target while confirmation is pending")?;
+                        c.borrow_mut().handle(Reply::delete(ChangedFolders::default(), None, Ok(true), false));
+                        fkey(&ui, 0, Key::LeftArrow);
+                        expect(c.borrow().cursor_row(0) == previous, "Left moves the cursor normally after deletion is cancelled")?;
+                        s.pass("delete confirmation holds pane keys until cancellation");
                     }
                 }
                 96 => {
