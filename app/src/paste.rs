@@ -107,20 +107,15 @@ fn fold(name: &str) -> String {
     name.to_lowercase()
 }
 const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-const RESERVED: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
 /// Why `name` cannot be used as a new name, if it cannot.
 pub fn name_error(name: &str, taken: &HashSet<String>) -> Option<&'static str> {
-    let base = fold(name.split('.').next().unwrap_or(""));
     if name.trim().is_empty() {
         Some("名前を入力してください")
     } else if name.contains(INVALID) || name.chars().any(char::is_control) {
         Some("使えない文字が含まれています")
     } else if name.ends_with(['.', ' ']) {
         Some("末尾に . や空白は使えません")
-    } else if RESERVED.contains(&base.trim_end()) {
+    } else if crate::shell::is_device_name(name) {
         Some("Windowsの予約名です")
     } else if taken.contains(&fold(name)) {
         Some("同じ名前が既にあります")
@@ -992,6 +987,12 @@ mod tests {
             ("x?.txt", false),
             ("x.", false),
             ("con.txt", false),
+            ("CoM¹.txt", false),
+            ("lpt² .txt", false),
+            ("CONIN$", false),
+            ("conout$.log", false),
+            ("com0", false),
+            ("COM10.txt", true),
             ("", false),
             ("a new.txt", true),
         ] {

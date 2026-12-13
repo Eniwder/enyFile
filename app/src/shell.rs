@@ -206,9 +206,10 @@ pub fn os_path(path: &Path) -> Result<PathBuf, String> {
 }
 /// Win32 strips trailing dots and spaces, and maps reserved device names even with an extension.
 fn win32_alters(name: &str) -> bool {
-    if name.ends_with(['.', ' ']) {
-        return true;
-    }
+    name.ends_with(['.', ' ']) || is_device_name(name)
+}
+
+pub(super) fn is_device_name(name: &str) -> bool {
     let base = name
         .split('.')
         .next()
@@ -2388,6 +2389,7 @@ mod tests {
             r"C:\plain\victim.",
             r"\\?\C:\a\console.txt",
             r"\\?\C:\COM10",
+            r"\\?\C:\COM¹0.txt",
         ] {
             assert!(os_path(Path::new(ok)).is_ok(), "{ok}");
         }
