@@ -2499,7 +2499,7 @@ impl Controller {
             .into(),
             rename: q.auto_name.clone().into(),
             name: name.into(),
-            replaceable: q.replaceable,
+            identified: q.identified,
         };
         if let Some(ui) = self.ui.upgrade() {
             ui.set_ask(info);
@@ -2524,8 +2524,8 @@ impl Controller {
             (1, Kind::File) => Answer::Newer,
             (2, _) => Answer::Skip,
             (3, _) if self.validate(&name).is_empty() => Answer::Rename(name),
-            (4, Kind::Folder) => Answer::Merge,
-            (5, Kind::Folder) if q.replaceable => Answer::Replace,
+            (4, Kind::Folder) if q.identified => Answer::Merge,
+            (5, Kind::Folder) if q.identified => Answer::Replace,
             (6, _) => Answer::Cancel,
             _ => return,
         };

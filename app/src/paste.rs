@@ -59,8 +59,8 @@ pub struct Question {
     pub to: Option<Meta>,
     pub auto_name: String,
     /// The existing folder has a file ID: without one, a swap before the paste runs could
-    /// not be detected, so it cannot be replaced.
-    pub replaceable: bool,
+    /// not be detected, so it cannot be merged or replaced.
+    pub identified: bool,
     /// Lower-cased names a rename may not use in the target folder.
     pub taken: HashSet<String>,
 }
@@ -89,6 +89,13 @@ pub struct Replacement {
     pub id: crate::pathid::Ident,
 }
 
+pub(super) struct Merge {
+    source: PathBuf,
+    source_id: crate::pathid::Ident,
+    target: PathBuf,
+    target_id: crate::pathid::Ident,
+}
+
 #[derive(Default)]
 pub struct Plan {
     pub moved: bool,
@@ -98,8 +105,8 @@ pub struct Plan {
     /// Items left out because the destination is the item itself or lies inside it.
     pub inside: usize,
     pub ops: Vec<Op>,
-    /// Source folders merged during a move, innermost first: removed if left empty.
-    pub merged: Vec<PathBuf>,
+    /// Innermost first so a move can remove empty source directories bottom up.
+    pub(super) merges: Vec<Merge>,
     pub skipped: bool,
 }
 
@@ -232,8 +239,6 @@ impl Planner<'_> {
             (_, false, Some(false)) => Kind::File,
             _ => Kind::Mismatch,
         };
-        let taken: HashSet<_> = self.names(dir)?.keys().cloned().collect();
-        let auto = auto_name(&name, from.directory, &taken);
         // Capture before asking: looking up after the answer would accept a swap
         // made while the confirmation was open. The planner already cached this ID.
         let target_id = if kind == Kind::Folder {
@@ -243,15 +248,23 @@ impl Planner<'_> {
         } else {
             None
         };
-        // "Replace, apply to all" reaching a folder that cannot be replaced: asked about.
+        // Ask again if the folder cannot safely be merged or replaced.
         let rule = self
             .rules
             .get(&kind)
-            .filter(|rule| **rule != Answer::Replace || target_id.is_some());
+            .filter(|rule| !matches!(rule, Answer::Merge | Answer::Replace) || target_id.is_some())
+            .cloned();
         let answer = match rule {
-            Some(Answer::Rename(_)) => Answer::Rename(auto),
-            Some(rule) => rule.clone(),
+            Some(Answer::Rename(_)) => {
+                let names = self.names(dir)?;
+                Answer::Rename(available_name(&name, from.directory, |key| {
+                    names.contains_key(key)
+                }))
+            }
+            Some(rule) => rule,
             None => {
+                let taken = self.names(dir)?.keys().cloned().collect();
+                let auto = auto_name(&name, from.directory, &taken);
                 let (answer, all) = (self.ask)(Question {
                     kind,
                     moved: self.plan.moved,
@@ -260,7 +273,7 @@ impl Planner<'_> {
                     from: from.clone(),
                     to: to.clone(),
                     auto_name: auto,
-                    replaceable: target_id.is_some(),
+                    identified: target_id.is_some(),
                     taken,
                 });
                 if all && matches!(kind, Kind::File | Kind::Folder) && answer != Answer::Cancel {
@@ -299,6 +312,13 @@ impl Planner<'_> {
                 self.push(source, dir, Some(new), true);
             }
             Answer::Merge if kind == Kind::Folder => {
+                // inside() cached the source identity before the question.
+                let source_id = self
+                    .ids
+                    .get(source)
+                    .ok_or_else(|| format!("結合元を識別できません: {}", source.display()))?;
+                let target_id = target_id
+                    .ok_or_else(|| format!("結合先を識別できません: {}", target.display()))?;
                 let mut children: Vec<PathBuf> = std::fs::read_dir(source)
                     .map_err(|e| format!("{}: {e}", source.display()))?
                     .map(|e| e.map(|e| e.path()))
@@ -310,9 +330,12 @@ impl Planner<'_> {
                         return Ok(Err(c));
                     }
                 }
-                if self.plan.moved {
-                    self.plan.merged.push(source.to_path_buf());
-                }
+                self.plan.merges.push(Merge {
+                    source: source.to_path_buf(),
+                    source_id,
+                    target,
+                    target_id,
+                });
             }
             Answer::Replace if kind == Kind::Folder => {
                 let id = target_id.ok_or_else(|| {
@@ -380,6 +403,12 @@ fn below(inner: &Path, outer: &Path) -> Option<PathBuf> {
     (!rest.as_os_str().is_empty()).then(|| rest.to_path_buf())
 }
 impl Plan {
+    pub fn merged_sources(&self) -> impl Iterator<Item = &Path> {
+        self.merges
+            .iter()
+            .filter(|_| self.moved)
+            .map(|m| m.source.as_path())
+    }
     /// Something appeared where we planned to create a new item, or a file to overwrite is
     /// no longer the one the user saw: executing would overwrite what nobody chose to.
     pub fn changed(&self) -> bool {
@@ -409,6 +438,16 @@ impl Plan {
             crate::shell::os_path(path)?;
         }
         let mut ids = crate::pathid::Idents::default();
+        for m in &self.merges {
+            for (path, id) in [(&m.source, m.source_id), (&m.target, m.target_id)] {
+                if ids.get(path) != Some(id) {
+                    return Err(format!(
+                        "結合するフォルダが確認後に変わったため中止しました: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
         // Replacing deletes the whole folder: without an ID a swap could not be told apart.
         for Replacement { path, id } in &self.replacements {
             if crate::pathid::ident(path) != Some(*id) {
@@ -466,11 +505,15 @@ impl Plan {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         let mut removed = Vec::new();
-        for dir in &self.merged {
+        for m in self.merges.iter().filter(|_| self.moved) {
+            let dir = &m.source;
             let link = std::fs::symlink_metadata(dir).map_or(true, |m| {
                 m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             });
-            if !link && std::fs::remove_dir(dir).is_ok() {
+            if !link
+                && crate::pathid::ident(dir) == Some(m.source_id)
+                && std::fs::remove_dir(dir).is_ok()
+            {
                 removed.push(dir.as_path());
             }
         }
@@ -519,6 +562,46 @@ mod tests {
                 )
             })
             .collect()
+    }
+    #[test]
+    fn merge_refuses_a_swapped_destination_even_with_only_fresh_children() {
+        for moved in [false, true] {
+            let f = fixture("merge-swap");
+            let dst = f.0.join("dst");
+            let target = dst.join("Folder");
+            std::fs::remove_file(target.join("inner.txt")).unwrap();
+            let plan = plan(&[f.0.join("src/Folder")], &dst, moved, &mut |q| {
+                assert_eq!(q.kind, Kind::Folder);
+                (Answer::Merge, true)
+            })
+            .unwrap()
+            .unwrap();
+            assert!(plan.verify().is_ok());
+            std::fs::rename(&target, dst.join("original")).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            assert!(!plan.changed());
+            assert!(plan.verify().is_err());
+        }
+    }
+    #[test]
+    fn move_keeps_a_replacement_at_the_merge_source() {
+        let f = fixture("merge-source-swap");
+        let source = f.0.join("src/Folder");
+        let plan = plan(
+            std::slice::from_ref(&source),
+            &f.0.join("dst"),
+            true,
+            &mut |_| {
+                std::fs::rename(&source, f.0.join("src/original")).unwrap();
+                std::fs::create_dir(&source).unwrap();
+                (Answer::Merge, false)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(plan.verify().is_err());
+        assert!(plan.remove_emptied().is_empty());
+        assert!(source.is_dir());
     }
     #[test]
     fn merge_recurses_and_asks_each_conflict() {
@@ -581,7 +664,7 @@ mod tests {
                     }
                     2 => {
                         assert_eq!(q.kind, Kind::Planned);
-                        assert!(q.to.is_none() && !q.replaceable);
+                        assert!(q.to.is_none() && !q.identified);
                         assert!(name_error("a (2).txt", &q.taken).is_some());
                         assert!(name_error("B.TXT", &q.taken).is_some());
                         (Answer::Rename(q.auto_name), true)
@@ -784,7 +867,7 @@ mod tests {
                 &f.0.join("dst"),
                 false,
                 &mut |q| {
-                    assert!(q.replaceable);
+                    assert!(q.identified);
                     (Answer::Replace, false)
                 },
             )
@@ -932,7 +1015,10 @@ mod tests {
         let moved = plan(&[root.join(r"src\J")], &root.join("dst"), true, &mut ask)
             .unwrap()
             .unwrap();
-        assert_eq!(moved.merged, [root.join(r"src\J")]);
+        assert_eq!(
+            moved.merged_sources().collect::<Vec<_>>(),
+            [root.join(r"src\J")]
+        );
         moved.remove_emptied();
         assert!(
             std::fs::symlink_metadata(root.join(r"src\J")).is_ok(),

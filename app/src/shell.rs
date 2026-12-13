@@ -1046,7 +1046,7 @@ pub fn transfer(
             changes.include_invalidated_item(&step.source);
         }
     }
-    for source in &plan.merged {
+    for source in plan.merged_sources() {
         changes.include_invalidated_item(source);
     }
     changes.resolve_folders();

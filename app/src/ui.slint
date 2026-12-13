@@ -65,7 +65,7 @@ export struct AgentLine { kind: int, text: string }
 // `dim`: still working or waiting).
 export struct PropRow { heading: bool, label: string, value: string, mono: bool, dim: bool }
 // kind: 0 file, 1 folder, 2 file/folder mismatch.
-export struct AskInfo { kind: int, name: string, existing-path: string, existing-detail: string, incoming-label: string, incoming-path: string, incoming-detail: string, rename: string, stem: int, replaceable: bool }
+export struct AskInfo { kind: int, name: string, existing-path: string, existing-detail: string, incoming-label: string, incoming-path: string, incoming-detail: string, rename: string, stem: int, identified: bool }
 
 component FlatButton inherits Rectangle {
     in property <string> text;
@@ -465,8 +465,7 @@ component AskDialog inherits FocusScope {
     }
     function choose(code: int) {
         if code == 0 || code == 1 { if root.info.kind != 0 { return; } }
-        if code == 4 { if root.info.kind != 1 { return; } }
-        if code == 5 { if root.info.kind != 1 || !root.info.replaceable { return; } }
+        if code == 4 || code == 5 { if root.info.kind != 1 || !root.info.identified { return; } }
         if code == 3 && !root.all {
             root.renaming = true;
             name-edit.text = root.info.rename;
@@ -550,9 +549,9 @@ component AskDialog inherits FocusScope {
                     // Only the choices that apply to this conflict are shown.
                     if root.info.kind == 0 : DialogButton { text: "上書き(O)"; clicked => { root.choose(0); } }
                     if root.info.kind == 0 : DialogButton { text: "新しければ上書き(N)"; clicked => { root.choose(1); } }
-                    if root.info.kind == 1 : DialogButton { text: "結合(G)"; clicked => { root.choose(4); } }
+                    if root.info.kind == 1 : DialogButton { text: "結合(G)"; enabled: root.info.identified; clicked => { root.choose(4); } }
                     DialogButton { text: "スキップ(S)"; clicked => { root.choose(2); } }
-                    if root.info.kind == 1 : DialogButton { text: "フォルダの置換(E)"; enabled: root.info.replaceable; clicked => { root.choose(5); } }
+                    if root.info.kind == 1 : DialogButton { text: "フォルダの置換(E)"; enabled: root.info.identified; clicked => { root.choose(5); } }
                     DialogButton { text: "リネーム(R)"; primary: root.renaming; clicked => { if root.renaming { root.confirm-rename(); } else { root.choose(3); } } }
                 }
                 Rectangle { vertical-stretch: 1; }
