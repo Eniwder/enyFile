@@ -2601,6 +2601,10 @@ impl Controller {
     }
 
     fn key(&mut self, p: usize, event: slint::language::KeyEvent) -> bool {
+        // The Shell confirmation may take a moment to receive keyboard focus.
+        if self.confirming > 0 {
+            return true;
+        }
         self.active(p);
         self.key_command(p, &event) || self.key_in_listing(p, &event)
     }
