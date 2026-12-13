@@ -436,11 +436,14 @@ impl Controller {
             return;
         };
         let same_query = self.panes[p].found.as_ref().is_some_and(|f| f.text == text);
-        let same_walk_settings = self.panes[p]
-            .finder
-            .as_ref()
-            .map(|s| s.uses(self.config.show_hidden[p], self.config.search_links));
-        if same_query && !fresh && same_walk_settings == Some(true) {
+        let session = self.panes[p].finder.as_ref();
+        let same_walk_settings =
+            session.map(|s| s.uses(self.config.show_hidden[p], self.config.search_links));
+        if same_query
+            && !fresh
+            && same_walk_settings == Some(true)
+            && session.is_some_and(|s| !s.overflow)
+        {
             return;
         }
         if self.panes[p]
@@ -672,6 +675,14 @@ impl Controller {
             finder::Event::Found(id, batch, done) => self.found(p, id, batch, done),
             finder::Event::Overflow => {
                 current.overflow = true;
+                // A keystroke may already have queued a search before the walk overflowed.
+                if self
+                    .finding
+                    .as_ref()
+                    .is_some_and(|f| f.pane == p && f.mode == 3)
+                {
+                    self.typing.stop();
+                }
                 self.message(format!(
                     "{}件を超えるため入力中の絞り込みを止めました。Enter で検索します",
                     self.index_limit

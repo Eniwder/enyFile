@@ -1918,6 +1918,17 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     if !c.borrow().panes[0].finder.as_ref().is_some_and(|f| f.overflow) {
                         return Ok(false);
                     }
+                    // Replay overflow during a pending edit without racing the debounce timer.
+                    s.session = {
+                        let mut c = c.borrow_mut();
+                        let session = c.panes[0].finder.as_mut().unwrap();
+                        session.overflow = false;
+                        session.id
+                    };
+                    edit_find(&ui, "pending");
+                    expect(c.borrow().typing.running(), "typing queues a search before overflow")?;
+                    c.borrow_mut().finder_event(0, s.session, finder::Event::Overflow);
+                    expect(!c.borrow().typing.running(), "overflow cancels an already queued search")?;
                     edit_find(&ui, "hit*");
                     expect(!c.borrow().typing.running(), "past the index limit typing does not search")?;
                     ui.invoke_find_done(true, "hit*".into());
@@ -1926,7 +1937,17 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     if !searched(&c, "hit*") {
                         return Ok(false);
                     }
-                    expect(found(&c) == ["a\\hit.rs", "b\\hit.txt"], &format!("past the index limit Enter walks the disk: {:?}", found(&c)))?;
+                    let added = root.join("tree/a/hit-new.txt");
+                    if s.session != 0 {
+                        expect(found(&c) == ["a\\hit.rs", "b\\hit.txt"], &format!("past the index limit Enter walks the disk: {:?}", found(&c)))?;
+                        std::fs::write(&added, "new").map_err(|e| e.to_string())?;
+                        c.borrow_mut().open_find(0, 3);
+                        ui.invoke_find_done(true, "hit*".into());
+                        s.session = 0;
+                        return Ok(false);
+                    }
+                    expect(found(&c).contains(&"a\\hit-new.txt".into()), "repeating the same query after overflow reads disk again")?;
+                    std::fs::remove_file(added).map_err(|e| e.to_string())?;
                     c.borrow_mut().index_limit = crate::finder::INDEX_LIMIT;
                     s.pass("past the index limit the search runs on Enter");
                     // Leaving the results stops the walk.
