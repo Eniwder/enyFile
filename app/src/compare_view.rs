@@ -343,14 +343,21 @@ impl Controller {
             return;
         }
         let base = c.base.each_ref().map(|snapshot| snapshot.rows.as_slice());
+        let paused = c.panes.iter().any(|&p| self.panes[p].wsl_paused);
         let matches = c.matches.get_or_insert_with(|| {
             let matches = compare::match_rows(base[0], base[1]);
             let pairs = compare::folder_pairs(base, &matches);
-            let states = pairs
-                .iter()
-                .map(|[a, _]| (a.clone(), compare::FolderState::Pending))
-                .collect();
-            if !pairs.is_empty() {
+            // A child check would open paths under the paused WSL folder.
+            let state = if paused {
+                compare::FolderState::Checked(compare::FolderResult {
+                    unreadable: true,
+                    ..Default::default()
+                })
+            } else {
+                compare::FolderState::Pending
+            };
+            let states = pairs.iter().map(|[a, _]| (a.clone(), state)).collect();
+            if !paused && !pairs.is_empty() {
                 let show_hidden = c.panes.map(|p| self.config.show_hidden[p]);
                 let mut check = FolderCheck::new(pairs, show_hidden);
                 check.start_available(&mut self.compare_workers);

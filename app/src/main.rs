@@ -1582,6 +1582,7 @@ impl Controller {
                 pane.watch = None;
                 pane.wsl_paused = true;
                 self.busy(p, false);
+                self.resume_compare_alignment(p);
                 if filter_failed {
                     self.restore_filter_input(p);
                     self.fail(format!("フィルターを適用できません: {reason}"));
@@ -1732,7 +1733,7 @@ impl Controller {
                 return;
             }
         };
-        if std::mem::take(&mut self.panes[p].wsl_paused) {
+        if reloaded && std::mem::take(&mut self.panes[p].wsl_paused) {
             self.message(if shell::wsl_distribution(&data.dir).is_some() {
                 "WSLに再接続しました"
             } else {
@@ -1770,9 +1771,10 @@ impl Controller {
         self.panes[p].fallback = None;
         let pane = &mut self.panes[p];
         let (reveal, special) = pane.apply_listing(mode, old, &data);
-        if changed
-            || !pane.watch.as_ref().is_some_and(shell::Watch::is_alive)
-            || (reloaded && shell::wsl_distribution(&data.dir).is_some())
+        if !pane.wsl_paused
+            && (changed
+                || !pane.watch.as_ref().is_some_and(shell::Watch::is_alive)
+                || (reloaded && shell::wsl_distribution(&data.dir).is_some()))
         {
             let dir = data.dir.clone();
             pane.watch = shell::watch(data.dir.clone(), move || {

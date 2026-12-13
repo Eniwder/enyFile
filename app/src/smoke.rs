@@ -2943,6 +2943,7 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     if !idle(&c) { return Ok(false); }
                     let mut c = c.borrow_mut();
                     for (p, dir) in ["refresh-left", "refresh-right"].into_iter().enumerate() {
+                        std::fs::create_dir(root.join(dir).join("refresh-child")).map_err(|e| e.to_string())?;
                         c.navigate(p, root.join(dir), Mode::New(None));
                     }
                 }
@@ -2959,13 +2960,15 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     let failed = case % 2;
                     let succeeded = 1 - failed;
                     let timeout = case >= 2;
-                    let new_name = format!("auto-success-{case}.txt");
                     let existing_name = if failed == 0 { "left.txt" } else { "fresh.txt" };
-                    {
+                    if case == 2 {
+                        c.borrow_mut().toggle_compare();
+                    }
+                    for skipped in [false, true] {
+                        let new_name = format!("auto-success-{case}-{skipped}.txt");
+                        let controller = &c;
                         let mut c = c.borrow_mut();
-                        if case == 2 {
-                            c.toggle_compare();
-                        }
+                        let only_here = c.compare.as_ref().unwrap().counts[succeeded];
                         for p in [0, 1] {
                             c.panes[p].watch = None;
                         }
@@ -2984,30 +2987,70 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         c.complete(succeeded, generation, Ok(snapshot));
                         expect(c.panes[failed].pending.is_some(), "the other automatic listing is still pending")?;
                         let generation = c.panes[failed].generation;
-                        if timeout {
+                        let skipped_message = "WSLは停止中です。F5で再接続できます";
+                        if skipped {
+                            let generations = [0, 1].map(|p| c.panes[p].generation);
+                            c.handle(Reply::AutomaticSkipped(failed, generation, skipped_message.into()));
+                            expect([0, 1].map(|p| c.panes[p].generation) == generations
+                                && c.panes[..2].iter().all(|pane| pane.pending.is_none())
+                                && c.panes[failed].wsl_paused
+                                && c.panes[failed].watch.is_none()
+                                && c.compare.as_ref().unwrap().checking.is_none(),
+                                "skipping keeps the last WSL listing without submitting a read or watch")?;
+                        } else if timeout {
                             c.panes[failed].listing_progress = Arc::new(Mutex::new(Instant::now() - LISTING_TIMEOUT));
                             c.listing_timed_out(failed, generation);
                         } else {
                             c.complete(failed, generation, Err("forced automatic read failure".into()));
                         }
-                        let left = c.panes[0].model.compare.borrow();
-                        let right = c.panes[1].model.compare.borrow();
-                        expect(matches!((&*left, &*right), (Some((a, 0)), Some((b, 1))) if Rc::ptr_eq(a, b)), "both panes share the restored alignment")?;
-                        let message = if timeout { "フォルダの応答" } else { "forced automatic read failure" };
-                        expect(ui.get_message_error() && ui.get_message().contains(message), "alignment recovery preserves the read error")?;
-                    }
-                    expect(compared(&c, succeeded).contains(&new_name) && compared(&c, failed).contains(&existing_name.into()), "alignment uses the new successful listing and the last available failed-side listing")?;
-                    if timeout {
-                        expect(!compared(&c, 0).contains(&"common.txt".into()), "alignment recovery keeps differences-only mode")?;
+                        {
+                            let left = c.panes[0].model.compare.borrow();
+                            let right = c.panes[1].model.compare.borrow();
+                            expect(matches!((&*left, &*right), (Some((a, 0)), Some((b, 1))) if Rc::ptr_eq(a, b)), "both panes share the restored alignment")?;
+                            let aligned = &left.as_ref().unwrap().0;
+                            let data = c.data(succeeded);
+                            let row = data.rows.iter().position(|entry| entry.name == new_name)
+                                .and_then(|i| aligned.row_of(succeeded, i));
+                            expect(row.is_some_and(|row| aligned.diffs[row].kind == if succeeded == 0 { 2 } else { 1 })
+                                && c.compare.as_ref().unwrap().counts[succeeded] == only_here + 1,
+                                "the new row has the correct marker and increments the side's difference count")?;
+                            if skipped {
+                                let child = data.rows.iter().position(|entry| entry.name == "refresh-child")
+                                    .and_then(|i| aligned.row_of(succeeded, i));
+                                expect(child.is_some_and(|row| aligned.diffs[row].unreadable),
+                                    "unchecked matched folders remain visible as unreadable")?;
+                            }
+                        }
+                        let message = if skipped { skipped_message } else if timeout { "フォルダの応答" } else { "forced automatic read failure" };
+                        expect(ui.get_message_error() != skipped && ui.get_message().contains(message), "alignment recovery preserves the completion message")?;
+                        drop(c);
+                        expect(compared(controller, succeeded).contains(&new_name) && compared(controller, failed).contains(&existing_name.into()), "alignment uses the new successful listing and the last available failed-side listing")?;
+                        if timeout {
+                            expect(!compared(controller, 0).contains(&"common.txt".into()), "alignment recovery keeps differences-only mode")?;
+                        }
                     }
                     if case == 3 {
-                        s.pass("automatic comparison refresh restores alignment after a read error or timeout on either side");
+                        s.pass("automatic comparison refresh restores alignment after a read error, timeout or skip on either side");
                     }
                 }
                 178 => {
                     if !idle(&c) { return Ok(false); }
                     let mut c = c.borrow_mut();
+                    let dir = c.data(0).dir.clone();
+                    c.navigate(0, dir, Mode::Automatic);
+                    let generation = c.panes[0].generation + 1;
+                    c.panes[0].generation = generation;
                     c.end_compare(None);
+                    c.handle(Reply::AutomaticSkipped(0, generation, "WSLは停止中です。F5で再接続できます".into()));
+                    expect(c.compare.is_none() && c.panes[..2].iter().all(|pane| pane.model.compare.borrow().is_none()),
+                        "a skipped automatic read arriving after comparison exit does not restore alignment")?;
+                    let cached = c.data(0);
+                    c.rearrange(0);
+                    c.panes[0].generation += 1;
+                    let sort_generation = c.panes[0].generation;
+                    c.complete(0, sort_generation, Ok(cached));
+                    expect(c.panes[0].pending.is_none() && c.panes[0].wsl_paused && c.panes[0].watch.is_none(),
+                        "sorting a cached listing keeps WSL paused and does not restart its watch")?;
                     c.set_layout(3, false);
                     let parent = root.join("paste-menu");
                     let dst = parent.join("destination");
@@ -3016,6 +3059,10 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     std::fs::write(parent.join("move-error.txt"), "move error").map_err(|e| e.to_string())?;
                     std::fs::write(parent.join("move-cancel.txt"), "move cancel").map_err(|e| e.to_string())?;
                     c.navigate(0, parent, Mode::New(None));
+                    c.handle(Reply::AutomaticSkipped(0, generation, "obsolete automatic reply".into()));
+                    expect(matches!(c.panes[0].pending, Some(Mode::New(_)))
+                        && !ui.get_message().contains("obsolete automatic reply"),
+                        "an obsolete skip leaves newer navigation pending")?;
                     c.navigate(1, dst.clone(), Mode::New(None));
                     c.navigate(2, dst, Mode::New(None));
                 }
