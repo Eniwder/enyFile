@@ -654,6 +654,14 @@ impl Config {
                 continue;
             }
             match key.as_str() {
+                // Keep placement as one snapshot without dropping newer fields.
+                "window" if let Some(Value::Object(placement)) = new => {
+                    if let Some(Value::Object(window)) = latest.get_mut(key) {
+                        window.extend(placement.clone());
+                    } else {
+                        latest.insert(key.clone(), Value::Object(placement.clone()));
+                    }
+                }
                 // These objects contain independently editable settings.
                 "places" | "start" | "columns" | "colors" | "font" | "agent" | "drive_dirs" => {
                     let old = old.and_then(Value::as_object).unwrap();
@@ -975,7 +983,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             &file,
-            r#"{ "theme": "dark", "places": { "music": "D:\\曲" }, "bookmarks": [ { "name": "作業", "path": "D:\\Work" } ] }"#,
+            r#"{ "theme": "dark", "window": { "future": 42 }, "places": { "music": "D:\\曲" }, "bookmarks": [ { "name": "作業", "path": "D:\\Work" } ] }"#,
         )
         .unwrap();
         let mut config = Config::load(file.clone());
@@ -1031,6 +1039,10 @@ mod tests {
         config.window = Some(placement);
         config.save().unwrap();
         assert_eq!(Config::load(file.clone()).window, Some(placement));
+        assert_eq!(
+            parse_settings(&fs::read(&file).unwrap()).unwrap()["window"]["future"],
+            42
+        );
         assert_eq!(
             config.agent_access,
             agent::Access::Folder,
