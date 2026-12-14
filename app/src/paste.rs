@@ -166,8 +166,8 @@ enum DestinationName {
 
 struct Planner<'a> {
     plan: Plan,
-    /// Names present or planned per destination folder.
-    names: HashMap<PathBuf, HashMap<String, DestinationName>>,
+    /// Aliases and case variants of a destination share the same reservations.
+    names: HashMap<crate::pathid::Ident, HashMap<String, DestinationName>>,
     rules: HashMap<Kind, Answer>,
     ask: &'a mut dyn FnMut(Question) -> (Answer, bool),
     ids: crate::pathid::Idents,
@@ -175,22 +175,28 @@ struct Planner<'a> {
 struct Cancelled;
 impl Planner<'_> {
     fn names(&mut self, dir: &Path) -> Result<&mut HashMap<String, DestinationName>, String> {
-        if !self.names.contains_key(dir) {
-            let set = std::fs::read_dir(dir)
-                .map_err(|e| format!("{}: {e}", dir.display()))?
-                .map(|entry| {
-                    entry.map(|e| {
-                        (
-                            fold(&e.file_name().to_string_lossy()),
-                            DestinationName::Existing,
-                        )
+        let id = self
+            .ids
+            .get(dir)
+            .ok_or_else(|| format!("貼り付け先を識別できません: {}", dir.display()))?;
+        match self.names.entry(id) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let set = std::fs::read_dir(dir)
+                    .map_err(|e| format!("{}: {e}", dir.display()))?
+                    .map(|entry| {
+                        entry.map(|e| {
+                            (
+                                fold(&e.file_name().to_string_lossy()),
+                                DestinationName::Existing,
+                            )
+                        })
                     })
-                })
-                .collect::<Result<HashMap<_, _>, _>>()
-                .map_err(|e| format!("{}: {e}", dir.display()))?;
-            self.names.insert(dir.to_path_buf(), set);
+                    .collect::<Result<HashMap<_, _>, _>>()
+                    .map_err(|e| format!("{}: {e}", dir.display()))?;
+                Ok(entry.insert(set))
+            }
         }
-        Ok(self.names.get_mut(dir).unwrap())
     }
     fn push(&mut self, source: &Path, dir: &Path, name: Option<String>, fresh: bool) {
         self.plan.ops.push(Op {
@@ -711,6 +717,29 @@ mod tests {
             assert!(!plan.changed());
             assert!(plan.verify().unwrap_err().contains("貼り付け元を上書き"));
         }
+    }
+    #[test]
+    fn case_variants_of_a_merge_target_share_name_reservations() {
+        let f = fixture("merge-alias");
+        let dst = f.0.join("dst");
+        let second = f.0.join("second/folder");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("inner.txt"), "second").unwrap();
+        let mut asked = Vec::new();
+        let plan = plan(&[f.0.join("src/Folder"), second], &dst, true, &mut |q| {
+            asked.push(q.kind);
+            match q.kind {
+                Kind::Folder => (Answer::Merge, true),
+                Kind::File => (Answer::Overwrite, true),
+                Kind::Planned => (Answer::Rename(q.auto_name), false),
+                Kind::Mismatch => unreachable!(),
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(asked, [Kind::Folder, Kind::File, Kind::Planned]);
+        assert!(plan.ops.last().unwrap().target().ends_with("inner (2).txt"));
+        assert!(plan.verify().is_ok());
     }
     #[test]
     fn planned_name_conflicts_ask_even_after_an_overwrite_rule() {
