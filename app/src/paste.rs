@@ -489,18 +489,13 @@ impl Plan {
             .iter()
             .filter_map(|op| op.overwrites.as_ref()?.id)
             .collect();
-        let mut displaced = Vec::new();
+        let mut sources = HashSet::new();
+        let mut destinations = HashSet::new();
         for op in &self.ops {
-            if inside(&op.dir, &op.source, &mut ids)? {
-                return Err(format!(
-                    "フォルダをその中へは貼り付けられません: {}",
-                    op.source.display()
-                ));
-            }
-            if ids
+            let id = ids
                 .get(&op.source)
-                .is_some_and(|id| overwritten.contains(&id))
-            {
+                .ok_or_else(|| format!("貼り付け元を識別できません: {}", op.source.display()))?;
+            if overwritten.contains(&id) {
                 return Err(format!(
                     "貼り付け元を上書きすることになるため中止しました: {}",
                     op.source.display()
@@ -512,6 +507,20 @@ impl Plan {
                     op.source.display()
                 ));
             }
+            sources.insert(id);
+            destinations.insert(&op.dir);
+        }
+        // A merge through a junction can write inside a different source tree.
+        for dir in destinations {
+            if ids.within_any(dir, |id| sources.contains(&id)) != Some(false) {
+                return Err(format!(
+                    "貼り付け元の外にあると確認できないため中止しました: {}",
+                    dir.display()
+                ));
+            }
+        }
+        let mut displaced = Vec::new();
+        for op in &self.ops {
             let mut enclosing = None;
             for (i, Replacement { path, .. }) in self.replacements.iter().enumerate() {
                 if inside(&op.source, path, &mut ids)? && enclosing.is_none() {
@@ -1106,6 +1115,22 @@ mod tests {
         assert!(made.status.success());
         std::fs::create_dir_all(root.join(r"dst\J")).unwrap();
         std::fs::write(root.join(r"dst\J\inner.txt"), "old").unwrap();
+        // The junction is a merge destination inside another source in this batch.
+        let mut sources = [root.join("elsewhere"), root.join(r"dst\J")];
+        for _ in 0..2 {
+            for moved in [false, true] {
+                let batch = plan(&sources, &root.join("src"), moved, &mut |q| match q.kind {
+                    Kind::Folder => (Answer::Merge, false),
+                    Kind::File => (Answer::Overwrite, false),
+                    _ => unreachable!(),
+                })
+                .unwrap()
+                .unwrap();
+                assert_eq!(batch.ops.len(), 2);
+                assert!(batch.verify().unwrap_err().contains("貼り付け元の外"));
+            }
+            sources.reverse();
+        }
         // Bulk merge applies to ordinary folders, never to either side of a link.
         for (src, dst) in [("src", "dst"), ("dst", "src")] {
             let sources = [root.join(src).join("Folder"), root.join(src).join("J")];

@@ -89,6 +89,10 @@ impl Idents {
     /// result inconclusive.
     pub fn within(&mut self, inner: &Path, outer: &Path) -> Option<bool> {
         let target = self.get(outer)?;
+        self.within_any(inner, |id| id == target)
+    }
+
+    pub fn within_any(&mut self, inner: &Path, matches: impl Fn(Ident) -> bool) -> Option<bool> {
         let mut resolved = None;
         let mut complete = true;
         for path in inner.ancestors().filter(|p| p.has_root()) {
@@ -105,14 +109,14 @@ impl Idents {
                 }
             }
             match self.get(path) {
-                Some(id) if id == target => return Some(true),
+                Some(id) if matches(id) => return Some(true),
                 Some(_) => {}
                 None => complete = false,
             }
         }
         for path in resolved?.ancestors().filter(|p| p.has_root()) {
             match self.get(path) {
-                Some(id) if id == target => return Some(true),
+                Some(id) if matches(id) => return Some(true),
                 Some(_) => {}
                 None => complete = false,
             }
