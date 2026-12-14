@@ -1803,7 +1803,8 @@ component SettingsDialog inherits Rectangle {
 export component App inherits Window {
     title: "enyFile";
     icon: @image-url("../icon.png");
-    preferred-width: 1280px; preferred-height: 780px; min-width: 760px; min-height: 420px;
+    preferred-width: 1280px; preferred-height: 780px; min-width: 760px;
+    min-height: max(420px, 86px + root.min-area-h + (root.agent-open ? 102px : 0px));
     background: Theme.chrome;
     in-out property <string> font-family: "Meiryo UI";
     in-out property <float> font-size: 13;
@@ -2199,8 +2200,11 @@ export component App inherits Window {
     property <length> area-x: 2px;
     property <length> area-y: 60px;
     property <length> area-w: self.width - 4px;
-    // The agent panel takes its room from the panes (their pages shrink with them).
-    property <length> agent-h: root.agent-open ? max(100px, min(self.height - 86px - 120px, (self.height - 86px) * root.agent-split)) : 0px;
+    // Leave the header, border and one complete row in every visible pane.
+    property <length> min-pane-h: 51px + root.row-h;
+    property <length> min-area-h: root.stacked ? 3 * root.min-pane-h + 8px
+        : root.quad ? 2 * root.min-pane-h + 4px : 118px;
+    property <length> agent-h: root.agent-open ? max(100px, min(self.height - 88px - root.min-area-h, (self.height - 86px) * root.agent-split)) : 0px;
     // 4 px between the panes and the panel hold its splitter.
     property <length> area-h: self.height - 60px - 26px - root.agent-h - (root.agent-open ? 2px : 0px);
     property <bool> stacked: root.pane-count == 3 && !root.three-columns;
@@ -2213,13 +2217,13 @@ export component App inherits Window {
     property <length> c-w2: root.c-avail - root.c-w0 - root.c-w1;
     // 3 stacked: heights from row-a < row-b.
     property <length> r-avail: root.area-h - 8px;
-    property <length> r-h0: root.r-avail * root.row-a;
-    property <length> r-h1: root.r-avail * (root.row-b - root.row-a);
+    property <length> r-h0: clamp(root.r-avail * root.row-a, root.min-pane-h, root.r-avail - 2 * root.min-pane-h);
+    property <length> r-h1: clamp(root.r-avail * root.row-b - root.r-h0, root.min-pane-h, root.r-avail - root.r-h0 - root.min-pane-h);
     property <length> r-h2: root.r-avail - root.r-h0 - root.r-h1;
     // 4: one column boundary and one row boundary.
     property <length> q-w0: (root.area-w - 4px) * root.quad-x;
     property <length> q-w1: root.area-w - 4px - root.q-w0;
-    property <length> q-h0: (root.area-h - 4px) * root.quad-y;
+    property <length> q-h0: clamp((root.area-h - 4px) * root.quad-y, root.min-pane-h, root.area-h - 4px - root.min-pane-h);
     property <length> q-h1: root.area-h - 4px - root.q-h0;
     p0 := Pane {
         keyboard-enabled: !root.dialog-open;

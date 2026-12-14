@@ -1612,10 +1612,39 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(ui.get_pane_count() == 3 && ui.get_three_columns(), "Ctrl+Shift+3: side by side")?;
                     layout_key("#");
                     expect(ui.get_pane_count() == 3 && !ui.get_three_columns(), "Ctrl+Shift+3 again: stacked")?;
+                    let check_rows = |panes: usize| -> Result<(), String> {
+                        let split = ui.get_agent_split();
+                        let open = ui.get_agent_open();
+                        let height = ui.window().size().to_logical(ui.window().scale_factor()).height;
+                        ui.set_agent_open(true);
+                        ui.set_agent_split(0.85);
+                        let mut first = [0; 4];
+                        for y in 0..height as i32 {
+                            let hit = ui.invoke_hit_drop(10.0, y as f32);
+                            if hit.pane >= 0 && hit.row == 0 {
+                                first[hit.pane as usize] += 1;
+                            }
+                        }
+                        ui.set_agent_open(open);
+                        ui.set_agent_split(split);
+                        let row = (ui.get_font_size() * 1.75).round().max(18.0) as i32;
+                        let visible = if panes == 3 { vec![0, 1, 2] } else { vec![0, 2] };
+                        expect(visible.iter().all(|&i| first[i] >= row), &format!("each pane needs a full first row under a large agent panel: {first:?}"))
+                    };
+                    let (a, b) = (ui.get_row_a(), ui.get_row_b());
+                    ui.set_row_a(0.1);
+                    ui.set_row_b(0.9);
+                    check_rows(3)?;
+                    ui.set_row_a(a);
+                    ui.set_row_b(b);
                     layout_key("#");
                     expect(ui.get_three_columns(), "third time: side by side again")?;
                     layout_key("$");
                     expect(ui.get_pane_count() == 4, "Ctrl+Shift+4")?;
+                    let quad = ui.get_quad_y();
+                    ui.set_quad_y(0.9);
+                    check_rows(4)?;
+                    ui.set_quad_y(quad);
                     layout_key("\"");
                     expect(ui.get_pane_count() == 2 && c.borrow().active == 0, "Ctrl+Shift+2: back to 2 panes, focus moved to a shown pane")?;
                     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("config.json")).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
