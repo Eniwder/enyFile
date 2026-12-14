@@ -737,12 +737,26 @@ impl Config {
             }
         }
         let text = serde_json::to_string_pretty(latest).map_err(|e| e.to_string())?;
-        // The sidecar lock protects the whole read/modify/replace, including the temp file.
-        let temp = self
-            .file
-            .with_extension(format!("json.{}.tmp", std::process::id()));
+        // A previous process may have left a file with the same PID.
+        let mut suffix = 0;
+        let (temp, mut output) = loop {
+            let pid = std::process::id();
+            let extension = if suffix == 0 {
+                format!("json.{pid}.tmp")
+            } else {
+                format!("json.{pid}-{suffix}.tmp")
+            };
+            let temp = self.file.with_extension(extension);
+            match fs::File::create_new(&temp) {
+                Ok(file) => break (temp, file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => suffix += 1,
+                Err(e) => return Err(e.to_string()),
+            }
+        };
         let result = (|| -> io::Result<()> {
-            fs::write(&temp, text)?;
+            let written = io::Write::write_all(&mut output, text.as_bytes());
+            drop(output);
+            written?;
             // A scanner or indexer may hold the file for a moment: retry briefly.
             for _ in 0..20 {
                 if fs::rename(&temp, &self.file).is_ok() {
@@ -766,6 +780,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn save_preserves_existing_temporary_files() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("enyfile-config-temp-{pid}"));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let old = file.with_extension(format!("json.{pid}.tmp"));
+        fs::write(&old, b"keep").unwrap();
+        let mut config = Config::load(file.clone());
+        config.save().unwrap();
+        assert!(
+            parse_settings(&fs::read(file).unwrap())
+                .unwrap()
+                .is_object()
+        );
+        assert_eq!(fs::read(old).unwrap(), b"keep");
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn broken_files_with_the_same_timestamp_are_both_preserved() {
         let dir =
