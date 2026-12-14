@@ -1860,7 +1860,7 @@ impl Controller {
                 return;
             }
         };
-        model.special.set(None);
+        model.leave_special(row, kind == 0 && shift);
         let mut selection = model.selection.borrow_mut();
         match kind {
             0 => selection.select(&data.rows, index, ctrl, shift, true),
@@ -2947,17 +2947,8 @@ impl Controller {
             }
             match model.slot(row) {
                 Some(Slot::Entry(index)) => {
+                    model.leave_special(row, shift);
                     let mut selection = model.selection.borrow_mut();
-                    // Leaving "..", a drive or a gap: the range starts at the first entry
-                    // in the direction of the move, not where an earlier range started.
-                    if shift
-                        && special.is_some()
-                        && let Some(Slot::Entry(first)) =
-                            model.entry_toward(cursor, row).and_then(|r| model.slot(r))
-                    {
-                        selection.anchor = Some(first);
-                    }
-                    model.special.set(None);
                     selection.select(&data.rows, index, ctrl, shift, false);
                     drop(selection);
                     self.reveal_row(p, row);

@@ -147,6 +147,17 @@ impl RowsModel {
         rows.into_iter()
             .find(|&row| matches!(self.slot(row), Some(Slot::Entry(_))))
     }
+    /// Starting a range from "..", a drive or a comparison gap uses the first
+    /// entry in the direction of travel, independent of the previous selection.
+    pub fn leave_special(&self, row: usize, extend: bool) {
+        if let Some(special) = self.special.take()
+            && extend
+            && let Some(first) = self.entry_toward(self.special_row(special), row)
+            && let Some(Slot::Entry(index)) = self.slot(first)
+        {
+            self.selection.borrow_mut().anchor = Some(index);
+        }
+    }
     pub fn special_row(&self, special: Special) -> usize {
         let data = self.data.borrow();
         match special {

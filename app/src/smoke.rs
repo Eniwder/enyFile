@@ -1324,6 +1324,25 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     fkey(&ui, 0, Key::Home);
                     shift_key(&ui, 0, Key::DownArrow);
                     expect(selected(&c, 0) == [names(&c, 0)[0].clone()], "a range from \"..\" ignores the earlier anchor")?;
+                    click(&ui, 0, 5, false);
+                    fkey(&ui, 0, Key::Home);
+                    ui.invoke_pointer(0, 1, false, true, 0);
+                    ui.invoke_pointer(0, 1, false, false, 1);
+                    expect(selected(&c, 0) == [names(&c, 0)[0].clone()], "Shift+click from parent ignores the previous cursor")?;
+                    click(&ui, 0, 5, false);
+                    click(&ui, 0, 0, true);
+                    ui.invoke_pointer(0, 2, true, true, 0);
+                    ui.invoke_pointer(0, 2, false, false, 1);
+                    let list = names(&c, 0);
+                    expect(selected(&c, 0) == [list[0].clone(), list[1].clone(), list[4].clone()], "Ctrl+Shift+click from parent adds to the old selection")?;
+                    fkey(&ui, 0, Key::End);
+                    let start = model.page_start.get();
+                    if last > entries && start <= entries {
+                        let row = (entries - start) as i32;
+                        ui.invoke_pointer(0, row, false, true, 0);
+                        ui.invoke_pointer(0, row, false, false, 1);
+                        expect(selected(&c, 0) == [list[entries - 1].clone()], "Shift+click back from a drive starts at the last entry")?;
+                    }
                     fkey(&ui, 0, Key::Home);
                     fkey(&ui, 0, Key::DownArrow);
                     s.pass("Shift+PageUp/PageDown/Home/End select entries only, from where the move starts");
@@ -1996,6 +2015,11 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(size.size_diff && !size.time_diff && !size.attr_diff, "only the size cell differs")?;
                     expect(c.borrow().panes[0].model.row_at(1).is_some_and(|row| row.gap), "the left side has an empty row for new.txt")?;
                     expect(ui.get_p0_info().compare == "-1 +1 ≠1 =2", &format!("counts in the info line: {}", ui.get_p0_info().compare))?;
+                    click(&ui, 0, 4, false);
+                    click(&ui, 0, 1, false);
+                    ui.invoke_pointer(0, 0, false, true, 0);
+                    ui.invoke_pointer(0, 0, false, false, 1);
+                    expect(selected(&c, 0) == ["dir"], "Shift+click backwards from a gap starts at the nearest entry")?;
                     // Vertical movement skips gaps on the active side and keeps both cursors aligned.
                     fkey(&ui, 0, slint::platform::Key::Home);
                     fkey(&ui, 0, slint::platform::Key::DownArrow);
