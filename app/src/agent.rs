@@ -485,6 +485,14 @@ fn execute(request: &mut Request, shared: &Shared, sink: &dyn Fn(Event) -> bool)
             let _ = stdin.write_all(prompt.as_bytes());
         });
     }
+    collect_output(child, shared, sink)
+}
+
+fn collect_output(
+    mut child: std::process::Child,
+    shared: &Shared,
+    sink: &dyn Fn(Event) -> bool,
+) -> Outcome {
     // Only the end of stderr is kept: it explains a failure that has no JSON error event.
     let stderr = child
         .stderr
@@ -492,36 +500,46 @@ fn execute(request: &mut Request, shared: &Shared, sink: &dyn Fn(Event) -> bool)
         .map(|err| std::thread::spawn(move || stderr_tail(err)));
     let mut parser = codex::Parser::default();
     let mut read_error = None;
-    if let Some(out) = child.stdout.take() {
-        let mut out = BufReader::new(out);
-        let mut bytes = Vec::new();
-        'read: loop {
-            let line = match json_line(&mut out, &mut bytes).and_then(|more| {
-                if !more {
-                    return Ok(None);
-                }
-                std::str::from_utf8(&bytes)
-                    .map(Some)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            }) {
-                Ok(Some(line)) => line,
-                Ok(None) => break,
-                Err(e) => {
-                    read_error = Some(format!("エージェントの出力を読めません: {e}"));
-                    // Kill the job to unblock both pipes; report an error, not cancellation.
-                    shared.stop();
-                    break;
-                }
-            };
-            for event in parser.parse(line) {
-                if !sink(event) {
-                    shared.stop();
-                    break 'read;
+    let stdout = child.stdout.take();
+    let status = std::thread::scope(|scope| {
+        // A descendant can keep either pipe open after the CLI exits. Close
+        // the job then, while still draining the CLI's buffered output.
+        let waiter = scope.spawn(move || {
+            let status = child.wait();
+            shared.job.lock().unwrap().take();
+            status
+        });
+        if let Some(out) = stdout {
+            let mut out = BufReader::new(out);
+            let mut bytes = Vec::new();
+            'read: loop {
+                let line = match json_line(&mut out, &mut bytes).and_then(|more| {
+                    if !more {
+                        return Ok(None);
+                    }
+                    std::str::from_utf8(&bytes)
+                        .map(Some)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        read_error = Some(format!("エージェントの出力を読めません: {e}"));
+                        // Kill the job to unblock both pipes; report an error, not cancellation.
+                        shared.stop();
+                        break;
+                    }
+                };
+                for event in parser.parse(line) {
+                    if !sink(event) {
+                        shared.stop();
+                        break 'read;
+                    }
                 }
             }
         }
-    }
-    let status = child.wait();
+        waiter.join().unwrap()
+    });
     let stderr = stderr
         .and_then(|t| t.join().ok())
         .unwrap_or_else(|| Ok(String::new()));
@@ -1054,6 +1072,7 @@ mod tests {
                 )
                 .unwrap();
                 // Exit while the descendant retains the inherited stdout handle.
+                println!(r#"{{"type":"thread.started","thread_id":"last-session"}}"#);
                 std::process::exit(0);
             }
             Ok("descendant") => std::thread::sleep(Duration::from_secs(30)),
@@ -1076,13 +1095,37 @@ mod tests {
                 let result =
                     version_output(fixture().env(CASE, "parent").env(MARKER, &marker), timeout);
                 let descendant = std::fs::read_to_string(&marker);
-                let _ = std::fs::remove_file(marker);
+                let _ = std::fs::remove_file(&marker);
                 assert!(
                     descendant.is_ok(),
                     "the fixture did not spawn its descendant"
                 );
                 assert!(result.unwrap_err().contains("タイムアウト"));
                 assert!(started.elapsed() < Duration::from_secs(10));
+
+                // A normal request has no timeout. Its last event must still
+                // arrive without waiting for the sleeping descendant.
+                let child = fixture()
+                    .env(CASE, "parent")
+                    .env(MARKER, &marker)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0)
+                    .spawn()
+                    .unwrap();
+                let shared = Shared::default();
+                *shared.job.lock().unwrap() = Some(Job::for_child(&child).unwrap());
+                resume_child(child.id()).unwrap();
+                let (tx, rx) = mpsc::channel();
+                let started = std::time::Instant::now();
+                let outcome = collect_output(child, &shared, &|event| tx.send(event).is_ok());
+                std::fs::remove_file(&marker).unwrap();
+                assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+                assert!(started.elapsed() < Duration::from_secs(10));
+                assert!(
+                    rx.try_iter()
+                        .any(|e| e == Event::Session("last-session".into()))
+                );
             }
         }
     }
