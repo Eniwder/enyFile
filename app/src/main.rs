@@ -2620,7 +2620,7 @@ impl Controller {
         let letter = event.text.to_lowercase();
         if ctrl && shift && !alt && is(Key::F12) {
             self.render_rebuild.request("manual Ctrl+Shift+F12");
-            self.message("描画を再初期化します");
+            self.message(RENDER_PENDING);
             return true;
         }
         if is(Key::Tab) {
@@ -3422,6 +3422,8 @@ fn crash_log(file: PathBuf) {
     }));
 }
 
+const RENDER_PENDING: &str = "描画を再初期化します";
+
 fn rebuild_rendering(
     ui: &App,
     reason: &'static str,
@@ -3465,8 +3467,10 @@ fn rebuild_rendering(
         ui.set_message(format!("描画の再初期化に失敗しました: {error}").into());
         ui.set_message_error(true);
     } else {
-        ui.set_message("描画を再初期化しました".into());
-        ui.set_message_error(false);
+        // Recovery can wait behind file operations. Preserve any later notification.
+        if ui.get_message() == RENDER_PENDING && !ui.get_message_error() {
+            ui.set_message("描画を再初期化しました".into());
+        }
         ui.window().request_redraw();
     }
 }

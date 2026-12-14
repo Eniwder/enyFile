@@ -15,6 +15,7 @@ pub fn start(
     let mut first_rebuilt = None;
     let mut folders: Vec<PathBuf> = Vec::new();
     let mut selections: Vec<Vec<PathBuf>> = Vec::new();
+    const FAILURE: &str = "ファイル操作に失敗しました（復旧テスト）";
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
         let result = (|| -> Result<bool, String> {
             if started.elapsed() > Duration::from_secs(75) { return Err("recovery check timed out".into()); }
@@ -32,23 +33,22 @@ pub fn start(
                 key.modifiers.control = true;
                 key.modifiers.shift = true;
                 ui.invoke_key_event(1, key);
+                c.borrow().fail(FAILURE);
                 stage = 1;
             } else if stage == 1 || stage == 3 {
                 if activity.borrow().graphics_generations <= baseline { return Ok(false); }
+                if ui.get_message() != FAILURE {
+                    return Err(format!("recovery overwrote operation failure at stage {stage}"));
+                }
                 let controller = c.borrow();
                 for p in 0..4 {
                     if controller.panes[p].model.data.borrow().dir != folders[p] || controller.selected_paths(p) != selections[p] {
                         return Err(format!("pane {} state changed across recreation", p + 1));
                     }
                 }
-                let mut alpha = 0;
-                let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-                // SAFETY: The alpha and flag outputs are live writable values with the API types.
-                unsafe { windows::Win32::UI::WindowsAndMessaging::GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)) }.map_err(|e| e.to_string())?;
-                let expected = (controller.config.opacity * 255.0).round() as u8;
-                if alpha != expected { return Err(format!("opacity not restored: {alpha} != {expected}")); }
+                check_opacity(h, controller.config.opacity)?;
                 drop(controller);
-                recovery::checkpoint(format!("render recovery native check: stage={stage} passed; generation={} alpha={alpha}", activity.borrow().graphics_generations));
+                recovery::checkpoint(format!("render recovery native check: stage={stage} passed; generation={}", activity.borrow().graphics_generations));
                 if stage == 3 { return Ok(true); }
                 baseline = activity.borrow().graphics_generations;
                 first_rebuilt = Some(Instant::now());
@@ -62,13 +62,14 @@ pub fn start(
                     // SAFETY: The repr(C) payload matches the notification layout and stays live through synchronous dispatch.
                     unsafe { SendMessageW(h, WM_POWERBROADCAST, Some(WPARAM(PBT_POWERSETTINGCHANGE as usize)), Some(LPARAM(&setting as *const _ as isize))); }
                 }
+                c.borrow().fail(FAILURE);
                 stage = 3;
             }
             Ok(false)
         })();
         if !matches!(result, Ok(false)) {
             let passed = result.is_ok();
-            let note = match result { Ok(_) => "PASS: manual and display-on recreation; pane state and opacity preserved".into(), Err(error) => format!("FAIL: {error}") };
+            let note = match result { Ok(_) => "PASS: manual and display-on recreation; pane state, opacity and notification preserved".into(), Err(error) => format!("FAIL: {error}") };
             let _ = std::fs::write(root.join("render-check.txt"), &note);
             recovery::checkpoint(note);
             if passed {
@@ -84,4 +85,27 @@ pub fn start(
         }
     });
     timer
+}
+
+fn check_opacity(h: HWND, opacity: f32) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    // SAFETY: Read only the extended style bits of the attached test window.
+    let style = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) };
+    if opacity >= 0.995 {
+        return if style & WS_EX_LAYERED.0 as isize == 0 {
+            Ok(())
+        } else {
+            Err("opaque window still has layered style".into())
+        };
+    }
+    let mut alpha = 0;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+    // SAFETY: The alpha and flag outputs are live writable values with the API types.
+    unsafe { GetLayeredWindowAttributes(h, None, Some(&mut alpha), Some(&mut flags)) }
+        .map_err(|e| e.to_string())?;
+    let expected = (opacity * 255.0).round() as u8;
+    if alpha != expected || !flags.contains(LWA_ALPHA) {
+        return Err(format!("opacity not restored: {alpha} != {expected}"));
+    }
+    Ok(())
 }
