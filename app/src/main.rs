@@ -635,6 +635,9 @@ fn hwnd(ui: &App) -> Option<HWND> {
 impl Controller {
     fn set_clipboard_marks(&self, files: Arc<clipmark::Files>) {
         for pane in &self.panes {
+            if files.is_empty() && pane.model.clipboard.borrow().is_empty() {
+                continue;
+            }
             *pane.model.clipboard.borrow_mut() = files.clone();
             for row in 0..pane.model.row_count() {
                 pane.model.notify.row_changed(row);

@@ -9,24 +9,21 @@ use std::{
 #[derive(Default)]
 pub struct Files {
     paths: HashSet<Vec<u16>>,
-    cut: bool,
 }
 impl Files {
     pub fn new(paths: &[PathBuf], cut: bool) -> Self {
+        if !cut {
+            return Self::default();
+        }
         Self {
             paths: paths.iter().map(|path| key(path)).collect(),
-            cut,
         }
     }
-    /// 0 = not on clipboard, 1 = copy, 2 = cut.
-    pub fn state(&self, path: &Path) -> i32 {
-        if self.paths.is_empty() || !self.paths.contains(&key(path)) {
-            0
-        } else if self.cut {
-            2
-        } else {
-            1
-        }
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+    pub fn is_cut(&self, path: &Path) -> bool {
+        !self.is_empty() && self.paths.contains(&key(path))
     }
 }
 fn key(path: &Path) -> Vec<u16> {
@@ -85,11 +82,11 @@ mod tests {
             PathBuf::from(r"\\server\share\folder"),
         ];
         let cut = Files::new(&paths, true);
-        assert_eq!(cut.state(Path::new(r"\\?\c:\folder\FILE.TXT")), 2);
-        assert_eq!(cut.state(Path::new(r"\\?\UNC\SERVER\SHARE\FOLDER\")), 2);
-        assert_eq!(cut.state(Path::new(r"C:\other\File.txt")), 0);
-        assert_eq!(cut.state(Path::new(r"\\server\share\folder\child.txt")), 0);
-        assert_eq!(Files::new(&paths, false).state(&paths[0]), 1);
-        assert_eq!(Files::default().state(&paths[0]), 0);
+        assert!(cut.is_cut(Path::new(r"\\?\c:\folder\FILE.TXT")));
+        assert!(cut.is_cut(Path::new(r"\\?\UNC\SERVER\SHARE\FOLDER\")));
+        assert!(!cut.is_cut(Path::new(r"C:\other\File.txt")));
+        assert!(!cut.is_cut(Path::new(r"\\server\share\folder\child.txt")));
+        assert!(Files::new(&paths, false).is_empty());
+        assert!(!Files::default().is_cut(&paths[0]));
     }
 }

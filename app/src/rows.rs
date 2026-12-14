@@ -386,7 +386,7 @@ impl RowsModel {
             .any(|s| matches!(s, Cow::Owned(_)));
         Some(Row {
             icon: self.entry_icon(entry),
-            transfer: self.clipboard.borrow().state(&entry.path),
+            cut: self.clipboard.borrow().is_cut(&entry.path),
             hidden: entry.hidden(),
             readonly: entry.attributes & 0x1 != 0,
             tinted: tint.is_some(),
