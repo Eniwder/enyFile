@@ -61,18 +61,7 @@ impl Pane {
             .as_ref()
             .and_then(|s| s.anchor.as_ref())
             .and_then(|p| data.positions.get(p).copied());
-        selection
-            .exceptions
-            .retain(|p| data.positions.contains_key(p));
-        selection.deferred = None;
-        selection.selected_count = if selection.all {
-            data.rows
-                .iter()
-                .filter(|e| selection.contains(&e.path))
-                .count()
-        } else {
-            selection.exceptions.len()
-        };
+        selection.restore_visible(&data.rows, &data.positions);
         // Keep the cursor on ".." or a drive across refresh; an empty folder puts it on "..",
         // and so does opening one, so a repeated Enter never starts the first program in it.
         let drives = self.model.drives.borrow().len();

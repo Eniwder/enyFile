@@ -596,6 +596,23 @@ impl Selection {
     pub fn count(&self) -> usize {
         self.selected_count
     }
+    pub fn restore_visible(&mut self, rows: &[Entry], positions: &HashMap<Arc<PathBuf>, usize>) {
+        // Hidden additions drop out of the selection. Exclusions from the
+        // Ctrl+A snapshot must survive as long as that snapshot does.
+        self.exceptions.retain(|path| {
+            positions.contains_key(path)
+                || self
+                    .universe
+                    .as_ref()
+                    .is_some_and(|all| all.contains_key(path))
+        });
+        self.deferred = None;
+        self.selected_count = if self.all {
+            rows.iter().filter(|e| self.contains(&e.path)).count()
+        } else {
+            self.exceptions.len()
+        };
+    }
     /// Keep the cursor actionable after refresh or removal clears the selection.
     pub fn select_current_if_empty(&mut self, rows: &[Entry]) {
         if self.count() == 0
@@ -677,9 +694,12 @@ impl Selection {
             .and_then(|p| new.iter().position(|e| &e.path == p))
             .or_else(|| (!new.is_empty()).then_some(0));
         self.anchor = anchor.and_then(|p| new.iter().position(|e| &e.path == p));
-        let present: HashSet<_> = new.iter().map(|e| e.path.clone()).collect();
-        self.exceptions.retain(|p| present.contains(p));
-        self.deferred = None;
+        let positions = new
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.clone(), i))
+            .collect();
+        self.restore_visible(new, &positions);
     }
 }
 
@@ -938,6 +958,14 @@ mod tests {
         selection.select(&rows, 8, true, false, true);
         assert!(selection.contains(&rows[8].path));
         assert_eq!(selection.count(), 9);
+        selection.select(&rows, 0, true, false, true);
+        let filtered = &rows[1..8];
+        selection.remap(&rows, filtered);
+        assert_eq!(selection.count(), 7);
+        selection.remap(filtered, &rows);
+        assert_eq!(selection.count(), 7);
+        assert!(!selection.contains(&rows[0].path));
+        assert!(!selection.contains(&rows[8].path));
     }
     #[test]
     fn simplified_chinese_name_survives_directory_scan() {

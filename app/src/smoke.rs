@@ -1715,6 +1715,9 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     expect(current() == "file129.txt" && ui.get_message().contains("見つかりません"), "no match keeps the cursor")?;
                     ui.invoke_find_done(false, "nothing*".into());
                     s.pass("Ctrl+F wildcard search, Ctrl+G / Ctrl+Shift+G");
+                    key("a", false);
+                    key(" ", false);
+                    expect(selected(&c, 0).len() == 149 && !selected(&c, 0).contains(&"file129.txt".into()), "exclude one file from Ctrl+A")?;
                     key("F", true);
                     expect(ui.get_find_mode() == 2, "Ctrl+Shift+F opens the filter bar")?;
                     edit_find(&ui, "*5.txt; file00");
@@ -1751,6 +1754,8 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                         return Ok(false);
                     }
                     expect(names(&c, 0).len() == 150 && ui.get_p0_info().filter.is_empty(), "Esc clears the filter")?;
+                    let items = selected(&c, 0);
+                    expect(items.len() == 149 && !items.contains(&"file129.txt".into()), "sorting and clearing a filter keeps Ctrl+A exclusions")?;
                     s.pass("Esc clears the filter");
                     c.borrow_mut().set_filter(0, "file00*");
                 }
