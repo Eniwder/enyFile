@@ -1,6 +1,9 @@
 # Unit tests + clipboard interop smoke. The smoke OVERWRITES the Windows clipboard;
 # plain text on it is saved and restored afterwards (other formats are not).
 param([switch]$NoBuild, [switch]$SmokeOnly)
+if (Test-Path -LiteralPath Env:ENYFILE_SMOKE_REFRESH_ONLY) {
+    throw 'Check.ps1 requires the full smoke suite. Run Remove-Item Env:ENYFILE_SMOKE_REFRESH_ONLY and try again.'
+}
 # cargo writes progress to stderr; failures are checked through exit codes.
 $ErrorActionPreference = 'Continue'
 $root = Split-Path $PSScriptRoot
