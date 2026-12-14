@@ -11,6 +11,7 @@ use std::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
     pub directory: bool,
+    pub folder_link: bool,
     pub size: u64,
     pub modified: SystemTime,
 }
@@ -20,9 +21,16 @@ pub struct Overwrite {
     id: Option<crate::pathid::Ident>,
 }
 fn meta(path: &Path) -> Option<Meta> {
-    let m = std::fs::metadata(path).ok()?;
+    let own = std::fs::symlink_metadata(path).ok()?;
+    let link = own.file_type().is_symlink();
+    let m = if link {
+        std::fs::metadata(path).ok()?
+    } else {
+        own
+    };
     Some(Meta {
         directory: m.is_dir(),
+        folder_link: link && m.is_dir(),
         size: m.len(),
         modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
     })
@@ -252,6 +260,11 @@ impl Planner<'_> {
         let rule = self
             .rules
             .get(&kind)
+            // Merging a junction acts on its target, potentially outside either tree.
+            .filter(|rule| {
+                !matches!(rule, Answer::Merge)
+                    || !(from.folder_link || to.as_ref().is_some_and(|m| m.folder_link))
+            })
             .filter(|rule| !matches!(rule, Answer::Merge | Answer::Replace) || target_id.is_some())
             .cloned();
         let answer = match rule {
@@ -1064,6 +1077,26 @@ mod tests {
         assert!(made.status.success());
         std::fs::create_dir_all(root.join(r"dst\J")).unwrap();
         std::fs::write(root.join(r"dst\J\inner.txt"), "old").unwrap();
+        // Bulk merge applies to ordinary folders, never to either side of a link.
+        for (src, dst) in [("src", "dst"), ("dst", "src")] {
+            let sources = [root.join(src).join("Folder"), root.join(src).join("J")];
+            let mut confirmed = false;
+            let planned = plan(&sources, &root.join(dst), true, &mut |q| {
+                if q.kind != Kind::Folder {
+                    return (Answer::Skip, false);
+                }
+                if q.source == sources[1] {
+                    assert_eq!(q.from.folder_link, src == "src");
+                    assert_eq!(q.to.unwrap().folder_link, dst == "src");
+                    confirmed = true;
+                    return (Answer::Skip, false);
+                }
+                (Answer::Merge, true)
+            })
+            .unwrap()
+            .unwrap();
+            assert!(confirmed && planned.skipped);
+        }
         // Merge J, skip its only file: nothing moves, and J is "emptied" only through the link.
         let mut ask = |q: Question| {
             (

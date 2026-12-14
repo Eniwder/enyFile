@@ -2454,7 +2454,9 @@ impl Controller {
             return;
         };
         let detail = |m: &paste::Meta, newer: bool| {
-            let kind = if m.directory {
+            let kind = if m.folder_link {
+                "リンク（結合はリンク先に作用）".to_string()
+            } else if m.directory {
                 "フォルダ".to_string()
             } else {
                 format!("{} バイト", m.size)
