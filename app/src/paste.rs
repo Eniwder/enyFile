@@ -463,11 +463,27 @@ impl Plan {
                 ));
             }
         }
+        // Shell and direct moves can run in different orders. No source may
+        // depend on the old contents of a file this batch will overwrite.
+        let overwritten: HashSet<_> = self
+            .ops
+            .iter()
+            .filter_map(|op| op.overwrites.as_ref()?.id)
+            .collect();
         let mut displaced = Vec::new();
         for op in &self.ops {
             if inside(&op.dir, &op.source, &mut ids)? {
                 return Err(format!(
                     "フォルダをその中へは貼り付けられません: {}",
+                    op.source.display()
+                ));
+            }
+            if ids
+                .get(&op.source)
+                .is_some_and(|id| overwritten.contains(&id))
+            {
+                return Err(format!(
+                    "貼り付け元を上書きすることになるため中止しました: {}",
                     op.source.display()
                 ));
             }
@@ -664,6 +680,24 @@ mod tests {
             ["Folder/inner.txt", "Folder/sub", "dst/a (3).txt"]
         );
         assert!(plan.replacements.is_empty() && !plan.skipped && !plan.changed());
+    }
+    #[test]
+    fn overwrite_cannot_destroy_another_source_in_the_batch() {
+        let f = fixture("overwrite-source");
+        let dst = f.0.join("dst");
+        let sources = [f.0.join("src/a.txt"), dst.join("a.txt")];
+        for moved in [false, true] {
+            let plan = plan(&sources, &dst, moved, &mut |q| match q.kind {
+                Kind::File => (Answer::Overwrite, false),
+                Kind::Planned => (Answer::Rename("b.txt".into()), false),
+                _ => unreachable!(),
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(names(&plan), ["dst/a.txt", "dst/b.txt"]);
+            assert!(!plan.changed());
+            assert!(plan.verify().unwrap_err().contains("貼り付け元を上書き"));
+        }
     }
     #[test]
     fn planned_name_conflicts_ask_even_after_an_overwrite_rule() {
