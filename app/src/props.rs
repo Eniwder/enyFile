@@ -681,9 +681,10 @@ impl Controller {
             return false;
         };
         let data = self.data(p);
-        let Some(entry) = data.rows.iter().find(|e| e.path.as_ref() == path) else {
+        let Some(&index) = data.positions.get(path) else {
             return false;
         };
+        let entry = &data.rows[index];
         self.close_props();
         self.props_opened += 1;
         let id = self.props_opened;

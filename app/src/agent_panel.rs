@@ -250,7 +250,7 @@ impl Controller {
             }
         };
         // Nothing selected: the cursor item, as the context menu does.
-        let cursor = self.selected_paths(p).is_empty();
+        let cursor = self.panes[p].model.selection.borrow().count() == 0;
         let selection: Vec<PathBuf> =
             match self.targets(p).iter().map(|p| shell::os_path(p)).collect() {
                 Ok(selection) => selection,

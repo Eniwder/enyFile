@@ -2001,7 +2001,7 @@ impl Controller {
     fn windows_properties(&mut self, p: usize) {
         let data = self.data(p);
         let target = match self.panes[p].model.special.get() {
-            Some(Special::Drive(i)) if self.selected_paths(p).is_empty() => {
+            Some(Special::Drive(i)) if self.panes[p].model.selection.borrow().count() == 0 => {
                 match self.drives.get(i) {
                     Some(drive) => ctxmenu::Target::Items(vec![drive.root.clone()]),
                     None => return,
