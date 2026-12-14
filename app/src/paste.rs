@@ -450,6 +450,12 @@ impl Plan {
         }
         // Replacing deletes the whole folder: without an ID a swap could not be told apart.
         for Replacement { path, id } in &self.replacements {
+            if self.merges.iter().any(|merge| merge.target_id == *id) {
+                return Err(format!(
+                    "結合先と同じフォルダを置換できません: {}",
+                    path.display()
+                ));
+            }
             if crate::pathid::ident(path) != Some(*id) {
                 return Err(format!(
                     "置換するフォルダが確認後に変わったため中止しました: {}",
@@ -602,6 +608,29 @@ mod tests {
         assert!(plan.verify().is_err());
         assert!(plan.remove_emptied().is_empty());
         assert!(source.is_dir());
+    }
+    #[test]
+    fn a_merge_target_can_be_merged_again_but_not_replaced() {
+        let f = fixture("merge-replace");
+        let second = f.0.join("second/Folder");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("more.txt"), "more").unwrap();
+        let sources = [f.0.join("src/Folder"), second];
+        for action in [Answer::Merge, Answer::Replace] {
+            let plan = plan(&sources, &f.0.join("dst"), false, &mut |q| {
+                let answer = if q.source == sources[1] {
+                    action.clone()
+                } else if q.kind == Kind::Folder {
+                    Answer::Merge
+                } else {
+                    Answer::Skip
+                };
+                (answer, false)
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(plan.verify().is_ok(), action == Answer::Merge);
+        }
     }
     #[test]
     fn merge_recurses_and_asks_each_conflict() {

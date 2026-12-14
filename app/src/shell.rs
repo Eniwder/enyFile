@@ -1055,6 +1055,14 @@ pub fn transfer(
             .iter()
             .map(|replacement| &replacement.path),
     )?;
+    // A backup name can itself be a planned destination. Never copy into a
+    // backup that will be deleted on success.
+    if !aside.is_empty() && plan.changed() {
+        return Err(with_kept(
+            "退避後に貼り付け先が変わったため中止しました".into(),
+            &restore(&aside),
+        ));
+    }
     // A source inside a replaced item (Folder\Folder replacing Folder) moved aside with it.
     let sources: Vec<PathBuf> = plan
         .ops
@@ -2856,6 +2864,34 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+    #[test]
+    fn backup_cannot_become_a_move_destination() {
+        let _ole = Apartment::new().unwrap();
+        let root = tree(
+            "backup-collision",
+            &[
+                r"src\Folder\new",
+                r"src\Folder~enyfile-old\keep",
+                r"dst\Folder\old",
+            ],
+        );
+        let before = snapshot(&root);
+        let plan = crate::paste::plan(
+            &[
+                root.join(r"src\Folder"),
+                root.join(r"src\Folder~enyfile-old"),
+            ],
+            &root.join("dst"),
+            true,
+            &mut |_| (crate::paste::Answer::Replace, false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(plan.verify().is_ok());
+        assert!(transfer(&plan, None, &mut Default::default()).is_err());
+        assert_eq!(snapshot(&root), before);
+        std::fs::remove_dir_all(root).unwrap();
     }
     /// Audit #3: the replaced folder is deleted only after the paste succeeded.
     #[test]
