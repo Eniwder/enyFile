@@ -2614,6 +2614,11 @@ impl Controller {
         self.key_command(p, &event) || self.key_in_listing(p, &event)
     }
 
+    fn layout_shortcut(&mut self, count: usize) {
+        let columns = count == 3 && !(self.config.panes == 3 && self.config.three_columns);
+        self.set_layout(count, columns);
+    }
+
     fn key_command(&mut self, p: usize, event: &slint::language::KeyEvent) -> bool {
         use slint::platform::Key;
         let is = |k: Key| event.text == slint::SharedString::from(k);
@@ -2666,9 +2671,7 @@ impl Controller {
                 _ => None,
             };
             if let Some(count) = layout {
-                // First press: tall panes side by side; again: wide panes stacked; and so on.
-                let columns = count == 3 && !(self.config.panes == 3 && self.config.three_columns);
-                self.set_layout(count, columns);
+                self.layout_shortcut(count);
                 return true;
             }
         }
@@ -3478,6 +3481,23 @@ fn rebuild_rendering(
     }
 }
 
+fn numpad_layout(
+    key: slint::winit_030::winit::keyboard::PhysicalKey,
+    state: impl Fn(windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> i16,
+) -> Option<usize> {
+    use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let (count, navigation) = match key {
+        PhysicalKey::Code(KeyCode::Numpad2) => (2, VK_DOWN),
+        PhysicalKey::Code(KeyCode::Numpad3) => (3, VK_NEXT),
+        PhysicalKey::Code(KeyCode::Numpad4) => (4, VK_LEFT),
+        _ => return None,
+    };
+    // With NumLock on, Windows can synthesize Shift-up before the navigation key.
+    let shift = state(VK_SHIFT) < 0 || (state(VK_NUMLOCK) & 1 != 0 && state(navigation) < 0);
+    (shift && state(VK_CONTROL) < 0 && state(VK_MENU) >= 0).then_some(count)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Must be set before any worker threads start. On Windows ordinary hide/show
     // retains the GL context; this Slint 1.18.1 switch forces suspend/recreation.
@@ -3714,6 +3734,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => {}
             }
+            if let winit::event::WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } = event
+                && event.state.is_pressed()
+                && let Some(count) = numpad_layout(event.physical_key, |key| {
+                    // SAFETY: GetKeyState reads the calling UI thread's keyboard state.
+                    unsafe {
+                        windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(key.0.into())
+                    }
+                })
+                && weak.upgrade().is_some_and(|ui| ui.get_listing_focused())
+                && let Some(c) = c.upgrade()
+            {
+                let mut c = c.borrow_mut();
+                if !event.repeat && c.confirming == 0 {
+                    c.layout_shortcut(count);
+                }
+                return EventResult::PreventDefault;
+            }
             if matches!(event, winit::event::WindowEvent::Focused(true)) {
                 if let Some(ui) = weak.upgrade() {
                     ui.window()
@@ -3932,6 +3973,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numpad_layout_requires_ctrl_shift_and_a_physical_numpad_key() {
+        use slint::winit_030::winit::keyboard::KeyCode;
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        for (digit, dedicated, nav, count) in [
+            (KeyCode::Numpad2, KeyCode::ArrowDown, VK_DOWN, 2),
+            (KeyCode::Numpad3, KeyCode::PageDown, VK_NEXT, 3),
+            (KeyCode::Numpad4, KeyCode::ArrowLeft, VK_LEFT, 4),
+        ] {
+            let check = |code: KeyCode, held: &[VIRTUAL_KEY], locked: bool| {
+                numpad_layout(code.into(), |key| {
+                    if key == VK_NUMLOCK {
+                        i16::from(locked)
+                    } else if held.contains(&key) {
+                        i16::MIN
+                    } else {
+                        0
+                    }
+                })
+            };
+            assert_eq!(check(digit, &[VK_CONTROL, VK_SHIFT], false), Some(count));
+            assert_eq!(check(digit, &[VK_CONTROL, nav], true), Some(count));
+            assert_eq!(check(digit, &[VK_CONTROL, nav], false), None);
+            assert_eq!(check(digit, &[VK_CONTROL], true), None);
+            assert_eq!(check(digit, &[VK_SHIFT], false), None);
+            assert_eq!(check(digit, &[VK_CONTROL, VK_SHIFT, VK_MENU], true), None);
+            assert_eq!(check(dedicated, &[VK_CONTROL, VK_SHIFT], false), None);
+        }
+    }
 
     #[test]
     fn navigation_discards_unstarted_icons_from_the_previous_listing() {

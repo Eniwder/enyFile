@@ -586,6 +586,7 @@ component Pane inherits Rectangle {
     callback navigate(string);
     callback crumb(int);
     callback pointer(int, bool, bool, int);
+    out property <bool> listing-focused: keys.has-focus && keys.enabled;
     callback key-event(KeyEvent) -> bool;
     callback blank();
     callback blank-menu(bool);
@@ -1836,6 +1837,8 @@ export component App inherits Window {
     in property <PaneInfo> p3-info;
     in property <bool> p3-busy;
     /// 2, 3 or 4 panes shown.
+    out property <bool> listing-focused: p0.listing-focused || p1.listing-focused
+        || p2.listing-focused || p3.listing-focused;
     in property <int> pane-count: 2;
     // 3 panes side by side (tall) instead of stacked (wide).
     in property <bool> three-columns;
