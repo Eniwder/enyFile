@@ -1616,7 +1616,8 @@ fn delete_inner(
 /// Starts in the file's own folder, as from Explorer: without it a .bat or .exe would run in
 /// enyFile's working folder and miss the files next to it.
 pub fn open(path: &Path) -> Result<(), String> {
-    execute("open", path, path.parent())
+    // Let Windows choose the default verb. Fonts can have "preview" but no "open".
+    execute(None, path, path.parent())
 }
 
 /// Inspect a .lnk only on explicit activation, on a worker. Never call Resolve:
@@ -1699,7 +1700,7 @@ pub fn is_junction(path: &Path) -> bool {
 }
 /// The "explore" verb, not "open": a folder's default verb may belong to another file manager.
 pub fn explore(dir: &Path) -> Result<(), String> {
-    execute("explore", dir, None)
+    execute(Some("explore"), dir, None)
 }
 /// A `shell:` name typed in the path bar (shell:Desktop, shell:Downloads, ...). Some(path):
 /// a folder with a path, for the pane. None: a virtual folder (Recycle Bin, This PC) that only
@@ -1730,16 +1731,16 @@ pub fn shell_folder(name: &str) -> Result<Option<PathBuf>, String> {
     explore(Path::new(name))?;
     Ok(None)
 }
-fn execute(verb: &str, path: &Path, folder: Option<&Path>) -> Result<(), String> {
+fn execute(verb: Option<&str>, path: &Path, folder: Option<&Path>) -> Result<(), String> {
     let folder = folder.map(wide).transpose()?;
     let path = wide(path)?;
-    let verb = windows::core::HSTRING::from(verb);
+    let verb = verb.map(windows::core::HSTRING::from);
     let _ole = Apartment::new()?;
     // SAFETY: The local OLE apartment and NUL-terminated arguments outlive the synchronous Shell call.
     let result = unsafe {
         ShellExecuteW(
             None,
-            &verb,
+            verb.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
             PCWSTR(path.as_ptr()),
             PCWSTR::null(),
             folder
@@ -2130,6 +2131,13 @@ pub fn watch(dir: PathBuf, changed: impl Fn() + Send + 'static) -> Option<Watch>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "Opens the Windows font viewer on the desktop"]
+    fn open_installed_font() {
+        let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        super::open(&windows.join(r"Fonts\arial.ttf")).unwrap();
+    }
+
     #[test]
     fn display_registration_does_not_trigger_rebuild_loop() {
         assert!(!super::display_became_on(None, 1));
