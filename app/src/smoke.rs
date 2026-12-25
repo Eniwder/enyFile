@@ -738,6 +738,22 @@ pub fn start(c: Rc<RefCell<Controller>>, root: PathBuf, log: Option<PathBuf>) ->
                     click(&ui, 0, a, false);
                     click(&ui, 0, j, true);
                     ui.invoke_focus_pane(0);
+                    let left = pathinput::display(&root.join("left"));
+                    for (key, expected) in [
+                        ("n", "a.txt\r\n日本語 ファイル.txt".to_string()),
+                        ("p", format!("{left}/a.txt\r\n{left}/日本語 ファイル.txt")),
+                    ] {
+                        let mut event = slint::language::KeyEvent::default();
+                        event.text = key.into();
+                        event.modifiers.alt = true;
+                        ui.invoke_key_event(0, event);
+                        let out = std::process::Command::new("powershell")
+                            .args(["-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write((Get-Clipboard -Raw))"])
+                            .output()
+                            .map_err(|e| e.to_string())?;
+                        expect(out.status.success() && out.stdout == expected.as_bytes(), &format!("Alt+{key} copies selected items as text"))?;
+                    }
+                    s.pass("Alt+N copies file names and Alt+P copies absolute paths, one per line");
                     window_ctrl_key(&ui, "c");
                     expect(c.borrow().panes[0].model.clipboard.borrow().is_empty(), "copy keeps no cut marks")?;
                     let (files, effect) = clip()?;

@@ -2788,8 +2788,12 @@ impl Controller {
             self.command(p, 3);
             return true;
         }
-        // Alt+F / E / W / T: the menu bar's access keys.
         if alt && !ctrl && !shift {
+            if matches!(letter.as_str(), "n" | "p") {
+                self.copy_text(p, letter == "n");
+                return true;
+            }
+            // Alt+F / E / W / T: the menu bar's access keys.
             let menu = match letter.as_str() {
                 "f" => Some(0),
                 "e" => Some(1),
